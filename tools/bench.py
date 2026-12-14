@@ -121,7 +121,7 @@ def driver_faults(started):
     )
 
 
-def run(exe, cache, output, args):
+def run(exe, cache, output, args, capture=False):
     output.mkdir()
     data = output / "data"
     shutil.copytree(args.save, data)
@@ -133,7 +133,7 @@ def run(exe, cache, output, args):
         LARP_SKIP_INTRO="1", LARP_FRAME_RATE=str(args.frame_rate), LARP_NO_TEARING="1",
         LARP_VSYNC="0", LARP_HITCH_MS="1", LARP_LAZY_PIPELINES="1", NO_COLOR="1",
     )
-    if args.capture:
+    if capture:
         pictures = output / "frames"
         pictures.mkdir()
         env.update(LARP_CAPTURE=str(pictures), LARP_CAPTURE_WORLD="1", LARP_CAPTURE_WORLD_EVERY="1000000")
@@ -213,7 +213,7 @@ def main():
     parser.add_argument("--duration", type=int, default=45)
     parser.add_argument("--frame-rate", type=int, default=1000, help="requested title setting; verify pacing in stats.json")
     parser.add_argument("--cache-seed", type=Path, help="copy the same existing cache into each arm before warming")
-    parser.add_argument("--capture", action="store_true", help="save world screenshots in a single run")
+    parser.add_argument("--capture", action="store_true", help="save world screenshots during run or ABBA warm-ups")
     args = parser.parse_args()
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", args.tag):
         parser.error("tag must use letters, digits, underscore or hyphen")
@@ -221,8 +221,6 @@ def main():
         parser.error("invalid timing window or limit")
     if args.mode == "abba" and (args.reference is None or args.build.resolve() == args.reference.resolve()):
         parser.error("abba requires two distinct fixed executable paths")
-    if args.mode == "abba" and args.capture:
-        parser.error("use run for screenshot capture")
     specifications = {"a": args.build.resolve(strict=True)}
     if args.mode == "abba":
         specifications["b"] = args.reference.resolve(strict=True)
@@ -246,7 +244,8 @@ def main():
     for index, arm in enumerate(order, 1):
         label = "warm" if args.mode == "abba" and index <= 2 else "timed"
         name = f"{index:02}-{label}-{arm}"
-        result = run(specifications[arm], output / f"cache-{arm}", output / name, args)
+        capture = args.capture and (args.mode == "run" or label == "warm")
+        result = run(specifications[arm], output / f"cache-{arm}", output / name, args, capture)
         if label == "timed":
             results.append({"arm": arm, "run": name, **result})
     (output / "results.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
