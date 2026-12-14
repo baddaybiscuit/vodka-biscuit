@@ -403,7 +403,9 @@ impl State {
                         }
                         // Views staged there answer no more.
                         let start = slot_address(slot);
-                        crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
+                        let end = start + u64::from(b.slots) * LARGE;
+                        crate::descriptor::stage::changed(start, end);
+                        crate::memory::forget_range(start, end);
                         // Lists not yet run that still hold the host copy
                         // keep the buffer.
                         rebar::dropped(&b);
