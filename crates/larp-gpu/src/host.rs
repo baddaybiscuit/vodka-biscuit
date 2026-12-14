@@ -2774,7 +2774,24 @@ const GPU_TWIN_SYNCED: u8 = 3;
 /// An open native list holds its allocator exclusively. Limit the number
 /// parked by title workers while waiting for a submission to take them.
 const MOST_PENDING_CLOSES: usize = 64;
+const MOST_PENDING_CLOSES_FOLD: usize = 256;
 static PENDING_CLOSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Default-off opt-in (`VODKA_FOLD_PRELUDE_BARRIERS=1`): keep more title lists
+/// parked open for barrier-only prelude folding and coalesce compatible
+/// consecutive barrier batches in `queue_barriers`.
+fn fold_prelude_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VODKA_FOLD_PRELUDE_BARRIERS")
+            .is_ok_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+#[inline(always)]
+fn most_pending_closes() -> usize {
+    if fold_prelude_barriers() { MOST_PENDING_CLOSES_FOLD } else { MOST_PENDING_CLOSES }
+}
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
 #[cfg(feature = "diagnostics")]
@@ -12336,9 +12353,10 @@ impl HostList {
         let can_park = self.gpu_work.load(Ordering::Relaxed) >= GPU_COMMANDS && late() && !dred_on();
         #[cfg(feature = "diagnostics")]
         let can_park = can_park && crate::capture::folder().is_none() && !crate::passrec::on();
+        let max_pending = most_pending_closes();
         if can_park
             && PENDING_CLOSES
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < MOST_PENDING_CLOSES).then_some(n + 1))
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < max_pending).then_some(n + 1))
                 .is_ok()
         {
             self.pending_close.store(true, Ordering::Release);
@@ -18032,18 +18050,33 @@ impl LazyTwinCache {
 }
 
 fn queue_barriers<T>(work: &mut Vec<PreludeWork<T>>, batches: Vec<crate::barriers::Batch>) {
+    queue_barriers_with(work, batches, fold_prelude_barriers());
+}
+
+fn queue_barriers_with<T>(work: &mut Vec<PreludeWork<T>>, batches: Vec<crate::barriers::Batch>, merge: bool) {
     let mut previous_full = ends_in_full_wait(work);
     let keep = |batch: &crate::barriers::Batch| {
         let full = batch.full();
         !(std::mem::replace(&mut previous_full, full) && full)
     };
+    let push_batch = |queued: &mut Vec<crate::barriers::Batch>, batch: crate::barriers::Batch| {
+        if merge && let Some(last) = queued.last_mut() && last.can_merge(&batch) {
+            last.merge(batch);
+        } else {
+            queued.push(batch);
+        }
+    };
     if let Some(PreludeWork::TitleBarriers(queued)) = work.last_mut() {
-        queued.extend(batches.into_iter().filter(keep));
+        for batch in batches.into_iter().filter(keep) {
+            push_batch(queued, batch);
+        }
     } else {
-        let mut batches = batches;
-        batches.retain(keep);
-        if !batches.is_empty() {
-            work.push(PreludeWork::TitleBarriers(batches));
+        let mut kept = Vec::new();
+        for batch in batches.into_iter().filter(keep) {
+            push_batch(&mut kept, batch);
+        }
+        if !kept.is_empty() {
+            work.push(PreludeWork::TitleBarriers(kept));
         }
     }
 }
@@ -18246,6 +18279,40 @@ mod group_plan_tests {
                 if first == &[1] && second == &[2]
                     && global.iter().map(Batch::full).eq([true, false, true])
                     && tail.iter().map(Batch::full).eq([true])
+        ));
+    }
+
+    #[test]
+    fn fold_prelude_barriers_merges_compatible_batches_when_enabled() {
+        use crate::barriers::{Batch, FULL, Global};
+        use PreludeWork::TitleBarriers;
+
+        let g1 = Global { sync: [0x80, 0x80], access: [0x10, 0x80] };
+        let g2 = Global { sync: [0x200, 0x80], access: [0x400, 0x80] };
+
+        let mut folded: Vec<PreludeWork<u32>> = Vec::new();
+        queue_barriers_with(&mut folded, vec![Batch::new(&[g1], &[])], true);
+        queue_barriers_with(&mut folded, vec![Batch::new(&[g2], &[])], true);
+        assert!(matches!(
+            folded.as_slice(),
+            [TitleBarriers(batches)] if batches.len() == 1 && batches[0].globals().len() == 2
+        ));
+
+        // When disabled (default), separate barrier batches remain separate.
+        let mut unmerged: Vec<PreludeWork<u32>> = Vec::new();
+        queue_barriers_with(&mut unmerged, vec![Batch::new(&[g1], &[])], false);
+        queue_barriers_with(&mut unmerged, vec![Batch::new(&[g2], &[])], false);
+        assert!(matches!(
+            unmerged.as_slice(),
+            [TitleBarriers(batches)] if batches.len() == 2
+        ));
+
+        // Consecutive full waits still collapse to one full batch when enabled.
+        let mut full_only: Vec<PreludeWork<u32>> = Vec::new();
+        queue_barriers_with(&mut full_only, vec![Batch::new(&[FULL], &[]), Batch::new(&[FULL], &[])], true);
+        assert!(matches!(
+            full_only.as_slice(),
+            [TitleBarriers(batches)] if batches.len() == 1 && batches[0].full()
         ));
     }
 
