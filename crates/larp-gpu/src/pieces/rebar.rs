@@ -734,6 +734,11 @@ pub(crate) fn unlock_uav_default(ptr: usize, write: bool) -> bool {
     };
     UAV_LOCKS_OPEN.fetch_sub(1, Relaxed);
     if write && entry.len > 0 {
+        // `go_up` uploads on the copy queue, which only waits on tile mappings
+        // (`copies_behind_tiles`), not on prior graphics/compute submissions.
+        // Wait for prior GPU work to finish so this fallback upload cannot race
+        // earlier shader writes to the same `DEFAULT` UAV piece.
+        crate::host::wait_gpu_idle();
         super::go_up(entry.address, entry.id, ptr, entry.len, entry.offset);
     }
     drop(entry);

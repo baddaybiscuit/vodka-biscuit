@@ -1027,23 +1027,27 @@ const READERS: [&str; 6] = ["fills", "constant views", "rectangles", "vertex hea
 /// Where the layer reads `[at, at + len)` (an address it was given): a
 /// piece's system copy for a piece's address (counted by reader, and apart
 /// where a program was declared to write the piece: its bytes on the card
-/// are not the system copy's), else `at`.
-pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
+/// are not the system copy's), `None` for a `DEFAULT` UAV piece (which has
+/// no CPU mapping), else `Some(at)`.
+pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> Option<u64> {
     if !holds(at, len) {
-        return at;
+        return Some(at);
     }
     let g = state();
     let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
         add(READ_NO_PIECE, 1);
-        return at;
+        return Some(at);
     };
+    if p.is_uav_default() {
+        return None;
+    }
     add(READS + reader as usize, 1);
     if p.is_rebar() {
         rebar::read(reader, len);
-    } else if !p.is_uav_default() && p.written {
+    } else if p.written {
         add(READS_WRITTEN + reader as usize, 1);
     }
-    p.system as u64 + (at - a)
+    Some(p.system as u64 + (at - a))
 }
 
 /// [`readable`] for a piece no program was declared to write: None for
@@ -1584,5 +1588,72 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_piece(system: usize, len: u64, direct: PieceKind) -> Piece {
+        Piece {
+            id: 1,
+            slot: 0,
+            offset: 0,
+            len,
+            system,
+            used: len as usize,
+            object: 0,
+            bind: 0,
+            kind: Kind::Other,
+            written: false,
+            span: None,
+            direct,
+            #[cfg(feature = "diagnostics")]
+            bound: false,
+        }
+    }
+
+    #[test]
+    fn readable_returns_none_for_uav_default_and_maps_other_kinds() {
+        let base = 0x7000_0000_0000u64;
+        let size = 0x0010_0000u64;
+        let prev_base = RANGE[0].swap(base, Relaxed);
+        let prev_size = RANGE[1].swap(size, Relaxed);
+
+        let uav_addr = base + 0x1000;
+        let rebar_addr = base + 0x2000;
+        let streamed_addr = base + 0x3000;
+        let rebar_sys = 0x0000_1234_0000usize;
+        let streamed_sys = 0x0000_5678_0000usize;
+
+        {
+            let mut g = state();
+            let s = g.get_or_insert_with(State::default);
+            s.pieces.insert(uav_addr, make_piece(uav_addr as usize, 0x1000, PieceKind::UavDefault));
+            s.pieces.insert(rebar_addr, make_piece(rebar_sys, 0x1000, PieceKind::Rebar));
+            s.pieces.insert(streamed_addr, make_piece(streamed_sys, 0x1000, PieceKind::Streamed));
+        }
+
+        // UavDefault has no CPU mapping: readable must return None.
+        assert_eq!(readable(uav_addr, 64, Reader::Map), None);
+        assert_eq!(readable(uav_addr + 0x80, 64, Reader::Fill), None);
+        // Rebar and Streamed pieces resolve to their CPU-mapped system address + offset.
+        assert_eq!(readable(rebar_addr + 0x40, 64, Reader::Map), Some(rebar_sys as u64 + 0x40));
+        assert_eq!(readable(streamed_addr + 0x20, 64, Reader::Map), Some(streamed_sys as u64 + 0x20));
+        // Addresses outside the pieces range pass through unchanged.
+        assert_eq!(readable(0x1000, 64, Reader::Map), Some(0x1000));
+
+        // Clean up global state.
+        {
+            let mut g = state();
+            if let Some(s) = g.as_mut() {
+                s.pieces.remove(&uav_addr);
+                s.pieces.remove(&rebar_addr);
+                s.pieces.remove(&streamed_addr);
+            }
+        }
+        RANGE[0].store(prev_base, Relaxed);
+        RANGE[1].store(prev_size, Relaxed);
     }
 }
