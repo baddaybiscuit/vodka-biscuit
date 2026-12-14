@@ -9391,9 +9391,11 @@ impl Host {
                 dirty.iter().map(|(s, _)| key(s)).any(|k| n.contains(&k))
                     || copies.iter().any(|c| n.contains(&key(&c.src)) || n.contains(&key(&c.dst)))
             });
-            let why = if touches { crate::queues::WHY_SEND } else { crate::queues::WHY_UNTOLD };
-            if self.order(crate::queues::GRAPHICS, *latest, why) && !touches {
-                crate::queues::untold_send(crate::queues::SEND_COPIES);
+            if touches || !prune_cross_queue_waits() {
+                let why = if touches { crate::queues::WHY_SEND } else { crate::queues::WHY_UNTOLD };
+                if self.order(crate::queues::GRAPHICS, *latest, why) && !touches {
+                    crate::queues::untold_send(crate::queues::SEND_COPIES);
+                }
             }
         }
         // A copy between host copies may write or read a buffer the copy
@@ -10630,11 +10632,13 @@ impl Host {
     /// send's `kind` (a `SEND_` place of `crate::queues`). The send is
     /// marked for the compute queue's lists ([`Host::sends_signal`]).
     fn graphics_send(&self, kind: usize, touches: impl Fn(&Touch) -> bool) {
-        self.sends_made.store(true, Ordering::Relaxed);
+        let prune = prune_cross_queue_waits();
+        if !(prune && kind == crate::queues::SEND_READBACK) {
+            self.sends_made.store(true, Ordering::Relaxed);
+        }
+        let tracked = graphics_send_kind_tracked(kind);
         let decided = self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
-            let live = |fence| fence > waited;
-            let latest = flights.iter().rev().find(|f| live(f.0))?.0;
-            Some((latest, flights.iter().any(|(fence, t)| live(*fence) && t.is_none_or(&touches))))
+            graphics_send_target(flights, waited, prune, tracked, &touches)
         });
         if let Some(Some((latest, named))) = decided {
             let why = if named { crate::queues::WHY_SEND } else { crate::queues::WHY_UNTOLD };
@@ -18840,6 +18844,115 @@ mod mips_retire_batch_tests {
         let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
         assert!(empty.is_empty());
         assert_eq!(empty_bytes, 0);
+    }
+}
+
+/// Default-off opt-in (`VODKA_PRUNE_CROSS_QUEUE_WAITS=1`) to prune provably
+/// redundant cross-queue `WHY_UNTOLD` / `WHY_SEND` waits when tracked
+/// `Touch` metadata proves no in-flight compute submission touches the
+/// graphics send's resources (and to avoid signalling `sends_at` on
+/// read-only GPU->CPU `SEND_READBACK` copies).
+fn prune_cross_queue_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VODKA_PRUNE_CROSS_QUEUE_WAITS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    })
+}
+
+/// Whether `kind` supplies a per-resource `touches` predicate to
+/// [`Host::graphics_send`]. Untracked kinds (`SEND_TILES`, `SEND_EVENT_TEXTURES`,
+/// `SEND_MIP_HANDLES`, `SEND_COPIES` via `graphics_send`) always keep their
+/// conservative cross-queue wait.
+fn graphics_send_kind_tracked(kind: usize) -> bool {
+    matches!(kind, crate::queues::SEND_READBACK | crate::queues::SEND_OBJECT_TEXTURES)
+}
+
+/// Choose the compute fence value (and whether it was explicitly named) that
+/// a graphics-side send must wait behind.
+///
+/// When `prune && tracked` is true (`VODKA_PRUNE_CROSS_QUEUE_WAITS=1` on a
+/// resource-tracked send), waits only behind the newest live compute flight
+/// whose `Touch` is unknown (`None`) or matches `touches`, pruning false
+/// `WHY_UNTOLD` waits when no live compute flight touches the send's resources.
+fn graphics_send_target(
+    flights: &[(u64, Option<&Touch>)],
+    waited: u64,
+    prune: bool,
+    tracked: bool,
+    touches: impl Fn(&Touch) -> bool,
+) -> Option<(u64, bool)> {
+    let live = |fence: u64| fence > waited;
+    if prune && tracked {
+        let matching = flights
+            .iter()
+            .rev()
+            .find(|(fence, t)| live(*fence) && t.is_none_or(&touches))?
+            .0;
+        return Some((matching, true));
+    }
+    let latest = flights.iter().rev().find(|f| live(f.0))?.0;
+    Some((latest, flights.iter().any(|(fence, t)| live(*fence) && t.is_none_or(&touches))))
+}
+
+#[cfg(test)]
+mod cross_queue_prune_tests {
+    use super::*;
+
+    #[test]
+    fn untracked_or_default_preserves_conservative_wait() {
+        let t1 = Touch::default();
+        let t2 = Touch::default();
+        let flights = [(10, Some(&t1)), (20, Some(&t2))];
+
+        // Default (prune = false): still waits on latest (20) with named=false (WHY_UNTOLD).
+        assert_eq!(graphics_send_target(&flights, 5, false, true, |_| false), Some((20, false)));
+        // Untracked kind (e.g. SEND_TILES) even with prune = true: preserves conservative wait.
+        assert_eq!(graphics_send_target(&flights, 5, true, false, |_| false), Some((20, false)));
+    }
+
+    #[test]
+    fn pruned_tracked_send_skips_unrelated_and_narrows_to_matching_flight() {
+        let mut t1 = Touch::default();
+        t1.textures.insert(0x1000, TexUse { write: false, bracket: false });
+        let t2 = Touch::default();
+        let flights = [(10, Some(&t1)), (20, Some(&t2))];
+
+        // No live flight touches 0x2000 -> pruned completely.
+        assert_eq!(
+            graphics_send_target(&flights, 5, true, true, |t| t.textures.contains_key(&0x2000)),
+            None
+        );
+        // Only flight 10 touches 0x1000 -> narrows wait from 20 down to 10 (WHY_SEND).
+        assert_eq!(
+            graphics_send_target(&flights, 5, true, true, |t| t.textures.contains_key(&0x1000)),
+            Some((10, true))
+        );
+        // Already waited past flight 10 -> no wait needed.
+        assert_eq!(
+            graphics_send_target(&flights, 10, true, true, |t| t.textures.contains_key(&0x1000)),
+            None
+        );
+    }
+
+    #[test]
+    fn pruned_tracked_send_preserves_wait_on_unknown_touch() {
+        let t1 = Touch::default();
+        let flights = [(10, Some(&t1)), (20, None)];
+
+        // Unknown Touch (None) must always be waited on.
+        assert_eq!(graphics_send_target(&flights, 5, true, true, |_| false), Some((20, true)));
+    }
+
+    #[test]
+    fn tracked_kinds_classification() {
+        assert!(graphics_send_kind_tracked(crate::queues::SEND_READBACK));
+        assert!(graphics_send_kind_tracked(crate::queues::SEND_OBJECT_TEXTURES));
+        assert!(!graphics_send_kind_tracked(crate::queues::SEND_TILES));
+        assert!(!graphics_send_kind_tracked(crate::queues::SEND_EVENT_TEXTURES));
+        assert!(!graphics_send_kind_tracked(crate::queues::SEND_MIP_HANDLES));
+        assert!(!graphics_send_kind_tracked(crate::queues::SEND_COPIES));
     }
 }
 
