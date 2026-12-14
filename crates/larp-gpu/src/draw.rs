@@ -3407,6 +3407,52 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// Resets only the title-side per-list logical bindings when merging a
+    /// subsequent title command list into an already-open host command list
+    /// (`VODKA_MERGE_SUBMIT_LISTS=1`). Keeps all in-flight ownership/lifetime
+    /// state (`dynamic`, `held`, `live`, `upload_blocks`, `kept_*`, etc.) and
+    /// host-side bound state (`host_heaps`, `host_pipeline`, `host_roots`,
+    /// `host_topology`) so redundant `SetDescriptorHeaps` / PSO / root-sig
+    /// calls are skipped across merged title lists.
+    pub(crate) fn reset_for_merged_list(&mut self, pipeline: This) {
+        use crate::host::Reuse;
+        self.pipeline = pipeline as usize;
+        self.heaps = [0; 2];
+        self.graphics.reuse();
+        self.compute.reuse();
+        self.vertex = [VertexView::default(); 32];
+        self.index = IndexView::default();
+        self.targets.reuse();
+        self.depth = 0;
+        self.targets_key = 0;
+        self.depth_state = 0;
+        self.targets_noted = None;
+        self.topology = 0;
+        self.topology_set = false;
+        self.pending_replay = true;
+        self.dirty_targets = false;
+        self.target_handles.reuse();
+        self.depth_handle = 0;
+        self.targets_set = false;
+        self.target_views.reuse();
+        self.depth_view = None;
+        self.viewports.reuse();
+        self.scissors.reuse();
+        self.blend = None;
+        self.stencil = None;
+        self.depth_bounds = None;
+        self.quad_mask = None;
+        self.quad_classed = None;
+        self.quad_bits = 0;
+        #[cfg(feature = "diagnostics")]
+        {
+            self.quad_unused = false;
+            self.views.reuse();
+        }
+        self.input_vertex = None;
+        self.input_index = None;
+    }
+
     /// What dropping it and taking `State::default()` did, keeping the
     /// containers' capacity (`crate::host::Reuse`): the dynamic slots given
     /// back first, as [`Drop`] does, then each field in the order of its
