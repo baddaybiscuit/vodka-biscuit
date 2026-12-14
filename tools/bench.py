@@ -50,6 +50,7 @@ def check_stop():
 
 
 def acquire():
+    waiting = False
     while True:
         check_stop()
         try:
@@ -66,8 +67,10 @@ def acquire():
                 LOCK.rmdir()
                 raise
             LOCK.rmdir()
-        print("Waiting for the shared GPU slot", flush=True)
-        time.sleep(30)
+        if not waiting:
+            print("Waiting for the shared GPU slot", flush=True)
+            waiting = True
+        time.sleep(5)
 
 
 def frame(line):
