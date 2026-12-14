@@ -203,6 +203,13 @@ const FAST_MUL_LEGACY: u32 = 256;
 /// emulations.
 pub(crate) const FAST_FP: u32 = 512;
 
+/// Scoped legacy-multiply fast path (`VODKA_SHADER_OPT=1`): in shaders that
+/// contain `v_cmp*_class_f32/f16`, keep exact `0 * anything = 0` only for
+/// `v_mul_legacy_f32` instructions whose result can transitively reach a
+/// float-class check, instead of disabling `FAST_MUL_LEGACY` for the entire
+/// shader. Default off.
+pub(crate) const SCOPED_CLASS_LEGACY_MUL: u32 = 16384;
+
 static RX_9000: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 // VGLALALA, vodka-rdna #76. Keep v0.7.0's default pass mask on the
@@ -253,7 +260,8 @@ pub fn shader_opt() -> u32 {
     let passes = PASSES.get_or_init(|| {
         let mask = std::env::var("LARP_SHADER_OPT").ok();
         let fast = std::env::var("LARP_AMD_FAST_FP").ok();
-        ShaderPasses::new(mask.as_deref(), fast.as_deref())
+        let vodka = std::env::var("VODKA_SHADER_OPT").ok();
+        ShaderPasses::new(mask.as_deref(), fast.as_deref(), vodka.as_deref())
     });
     if !host_is_amd() {
         passes.other
@@ -271,9 +279,9 @@ struct ShaderPasses {
 }
 
 impl ShaderPasses {
-    fn new(mask: Option<&str>, fast: Option<&str>) -> Self {
-        let other = shader_passes(mask, fast, false);
-        let radeon = shader_passes(mask, fast, true);
+    fn new(mask: Option<&str>, fast: Option<&str>, vodka: Option<&str>) -> Self {
+        let other = shader_passes_with_vodka(mask, fast, vodka, false);
+        let radeon = shader_passes_with_vodka(mask, fast, vodka, true);
         // Both masks already honor an explicit LARP_SHADER_OPT. Only a
         // recognized AMD override should replace the family default.
         let rx_9000 = if lighting_override(fast).is_some() { radeon } else { other };
@@ -291,7 +299,17 @@ fn lighting_override(value: Option<&str>) -> Option<bool> {
 
 /// Adapted from VGLALALA/vodka-rdna 91aa79c. Fast math can spread NaN/Inf
 /// through indirect lighting on Radeon. A valid explicit mask still wins.
+#[cfg_attr(not(test), allow(dead_code))]
 fn shader_passes(value: Option<&str>, amd_fast: Option<&str>, amd: bool) -> u32 {
+    shader_passes_with_vodka(value, amd_fast, None, amd)
+}
+
+fn shader_passes_with_vodka(
+    value: Option<&str>,
+    amd_fast: Option<&str>,
+    vodka_opt: Option<&str>,
+    amd: bool,
+) -> u32 {
     let parsed = value
         .map(str::trim)
         .and_then(|v| match v.strip_prefix("0x") {
@@ -304,7 +322,29 @@ fn shader_passes(value: Option<&str>, amd_fast: Option<&str>, amd: bool) -> u32 
     } else {
         all
     };
-    parsed.map_or(default, |n| n & all)
+    let mut mask = parsed.map_or(default, |n| n & (all | SCOPED_CLASS_LEGACY_MUL));
+    if lighting_override(vodka_opt) == Some(true) && mask & FAST_MUL_LEGACY != 0 {
+        mask |= SCOPED_CLASS_LEGACY_MUL;
+    }
+    mask
+}
+
+#[cfg(test)]
+#[test]
+fn vodka_shader_opt_is_off_by_default_and_gates_scoped_class_legacy_mul() {
+    assert_eq!(shader_passes_with_vodka(None, None, None, false) & SCOPED_CLASS_LEGACY_MUL, 0);
+    assert_eq!(shader_passes_with_vodka(None, None, Some("0"), false) & SCOPED_CLASS_LEGACY_MUL, 0);
+    assert_ne!(shader_passes_with_vodka(None, None, Some("1"), false) & SCOPED_CLASS_LEGACY_MUL, 0);
+    assert_ne!(
+        shader_passes_with_vodka(None, None, Some("true"), false) & SCOPED_CLASS_LEGACY_MUL,
+        0
+    );
+    // Respects explicit LARP_SHADER_OPT=0 and AMD default-off FAST_MUL_LEGACY.
+    assert_eq!(shader_passes_with_vodka(Some("0"), None, Some("1"), false), 0);
+    assert_eq!(
+        shader_passes_with_vodka(None, None, Some("1"), true) & SCOPED_CLASS_LEGACY_MUL,
+        0
+    );
 }
 
 #[cfg(test)]
@@ -363,15 +403,15 @@ fn rx_9000_passes_preserve_the_release_mask_and_honor_explicit_settings() {
     let strict = all & !(FAST_FP | FAST_MUL_LEGACY);
     for mask in [None, Some(""), Some("bad")] {
         for fast in [None, Some(""), Some("invalid"), Some("1"), Some(" ON ")] {
-            assert_eq!(ShaderPasses::new(mask, fast).rx_9000, all);
+            assert_eq!(ShaderPasses::new(mask, fast, None).rx_9000, all);
         }
         for fast in ["0", "false", " OFF "] {
-            let passes = ShaderPasses::new(mask, Some(fast));
+            let passes = ShaderPasses::new(mask, Some(fast), None);
             assert_eq!((passes.other, passes.radeon, passes.rx_9000), (all, strict, strict));
         }
     }
     for fast in [None, Some("1"), Some("0")] {
-        let passes = ShaderPasses::new(Some("0x100"), fast);
+        let passes = ShaderPasses::new(Some("0x100"), fast, None);
         assert_eq!((passes.other, passes.radeon, passes.rx_9000), (256, 256, 256));
     }
 }

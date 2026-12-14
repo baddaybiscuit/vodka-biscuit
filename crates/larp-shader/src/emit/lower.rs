@@ -86,6 +86,110 @@ fn round_rpi(s: &mut Shader, c: usize, a: V) -> V {
     s.m.select(c, up, next, down)
 }
 
+/// Backward SSA reachability from every `v_cmp*_class_f32/f16` operand.
+///
+/// Any SSA value in the returned set can transitively influence a float-class
+/// check (including conservatively through LDS or scratch memory if the walk
+/// reaches a `ds_read*` / `scratch_load*`). `v_mul_legacy_f32` instructions
+/// whose outputs are outside this set cannot affect any `v_cmp*_class_*`
+/// check and can safely use the host `FAST_MUL_LEGACY` path (still guarded by
+/// `may_be_non_finite`).
+fn class_check_reach(p: &Program) -> HashSet<Value> {
+    #[derive(Clone, Copy)]
+    enum Def {
+        Inst(usize, usize),
+        Phi(usize, usize),
+    }
+
+    let mut defs: HashMap<Value, Def> = HashMap::new();
+    let mut worklist: Vec<Value> = Vec::new();
+    let mut marked: HashSet<Value> = HashSet::new();
+
+    let push = |v: Value, marked: &mut HashSet<Value>, worklist: &mut Vec<Value>| {
+        if marked.insert(v) {
+            worklist.push(v);
+        }
+    };
+
+    for (bi, block) in p.blocks.iter().enumerate() {
+        for (pi, phi) in block.phis.iter().enumerate() {
+            defs.insert(phi.value, Def::Phi(bi, pi));
+        }
+        for (ii, inst) in block.insts.iter().enumerate() {
+            for &(_, v) in &inst.writes {
+                defs.insert(v, Def::Inst(bi, ii));
+            }
+            if matches!(
+                inst.name(),
+                "v_cmp_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f32" | "v_cmpx_class_f16"
+            ) {
+                for &(reg, v) in &inst.reads {
+                    if reg != Reg::S(EXEC) && reg != Reg::S(EXEC + 1) {
+                        push(v, &mut marked, &mut worklist);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut seeded_lds = false;
+    let mut seeded_scratch = false;
+
+    while let Some(v) = worklist.pop() {
+        let Some(&def) = defs.get(&v) else {
+            continue;
+        };
+        match def {
+            Def::Phi(bi, pi) => {
+                for &input in &p.blocks[bi].phis[pi].args {
+                    push(input, &mut marked, &mut worklist);
+                }
+            }
+            Def::Inst(bi, ii) => {
+                let inst = &p.blocks[bi].insts[ii];
+                let name = inst.name();
+                if !seeded_lds && (name.starts_with("ds_read") || name.starts_with("ds_load")) {
+                    seeded_lds = true;
+                    for blk in &p.blocks {
+                        for store in &blk.insts {
+                            if store.name().starts_with("ds_write")
+                                || store.name().starts_with("ds_store")
+                            {
+                                for &(reg, sv) in &store.reads {
+                                    if reg != Reg::S(EXEC) && reg != Reg::S(EXEC + 1) {
+                                        push(sv, &mut marked, &mut worklist);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !seeded_scratch && name.starts_with("scratch_load") {
+                    seeded_scratch = true;
+                    for blk in &p.blocks {
+                        for store in &blk.insts {
+                            if store.name().starts_with("scratch_store") {
+                                for &(reg, sv) in &store.reads {
+                                    if reg != Reg::S(EXEC) && reg != Reg::S(EXEC + 1) {
+                                        push(sv, &mut marked, &mut worklist);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for &(reg, rv) in &inst.reads {
+                    if reg != Reg::S(EXEC) && reg != Reg::S(EXEC + 1) {
+                        push(rv, &mut marked, &mut worklist);
+                    }
+                }
+            }
+        }
+    }
+
+    marked
+}
+
 fn legacy_product(m: &mut Module, block: usize, a: V, b: V, fast: bool) -> V {
     let product = m.bin(block, Bin::Mul, a, b);
     if fast {
@@ -144,6 +248,44 @@ fn host_float_bits_gating_and_legacy_mul_shortcut() {
     assert_eq!(r_norm, V::Inst(4));
     assert_eq!(r_sub, V::Inst(9));
     assert_eq!(r_dyn, V::Inst(14));
+}
+
+#[cfg(test)]
+#[test]
+fn is_provably_finite_recognizes_safe_f32_producers() {
+    let mut m = Module::default();
+    let b = m.new_block();
+    let f32t = m.float();
+    let i32t = m.int(32);
+    let ptr_f = m.global("f", f32t, 3);
+    let ptr_i = m.global("i", i32t, 3);
+    let dyn_f = m.load(b, ptr_f);
+    let dyn_i = m.load(b, ptr_i);
+
+    let finite_k = m.f32(1.5f32.to_bits());
+    let inf_k = m.f32(f32::INFINITY.to_bits());
+    let nan_k = m.f32(f32::NAN.to_bits());
+    assert!(m.is_provably_finite(finite_k, 3));
+    assert!(!m.is_provably_finite(inf_k, 3));
+    assert!(!m.is_provably_finite(nan_k, 3));
+    assert!(!m.is_provably_finite(dyn_f, 3));
+
+    let from_u = m.cast(b, Cast::UiToFp, dyn_i, f32t);
+    let from_s = m.cast(b, Cast::SiToFp, dyn_i, f32t);
+    assert!(m.is_provably_finite(from_u, 3));
+    assert!(m.is_provably_finite(from_s, 3));
+
+    let zero = m.f32(0);
+    let neg_finite = m.bin(b, Bin::Sub, zero, from_u);
+    let neg_dyn = m.bin(b, Bin::Sub, zero, dyn_f);
+    assert!(m.is_provably_finite(neg_finite, 3));
+    assert!(!m.is_provably_finite(neg_dyn, 3));
+
+    let cond = m.bool(true);
+    let sel_finite = m.select(b, cond, finite_k, from_s);
+    let sel_mixed = m.select(b, cond, finite_k, dyn_f);
+    assert!(m.is_provably_finite(sel_finite, 3));
+    assert!(!m.is_provably_finite(sel_mixed, 3));
 }
 
 #[cfg(test)]
@@ -1317,6 +1459,10 @@ struct Lower<'a> {
     /// Whether this shader explicitly classifies NaN/Inf (`v_cmp*_class_f32/f16`),
     /// requiring exact `0 * anything = 0` legacy multiplication semantics.
     has_class_check: bool,
+    /// SSA values that can transitively reach a `v_cmp*_class_f32/f16` operand
+    /// (populated when `SCOPED_CLASS_LEGACY_MUL` is enabled and `has_class_check`
+    /// is true).
+    class_check_values: HashSet<Value>,
 }
 
 /// The round mode of 16-bit float results (MODE bits 3:2: 0 nearest even, 3 toward zero)
@@ -3779,6 +3925,13 @@ impl<'a> Lower<'a> {
                 "v_cmp_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f32" | "v_cmpx_class_f16"
             )
         });
+        let class_check_values = if has_class_check
+            && super::shader_opt() & super::SCOPED_CLASS_LEGACY_MUL != 0
+        {
+            class_check_reach(p)
+        } else {
+            HashSet::new()
+        };
         Lower {
             s,
             x,
@@ -3928,6 +4081,7 @@ impl<'a> Lower<'a> {
             mesh_writes: Vec::new(),
             f16_sites: Default::default(),
             has_class_check,
+            class_check_values,
         }
     }
 
@@ -6445,10 +6599,25 @@ impl<'a> Lower<'a> {
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
+        let scoped = super::shader_opt() & super::SCOPED_CLASS_LEGACY_MUL != 0;
+        let class_sensitive = if scoped {
+            self.has_class_check
+                && inst
+                    .writes
+                    .iter()
+                    .any(|&(_, v)| self.class_check_values.contains(&v))
+        } else {
+            self.has_class_check
+        };
+        let safe_for_class = scoped
+            && (self.s.m.float_k(a).is_some_and(f32::is_normal)
+                || self.s.m.float_k(b).is_some_and(f32::is_normal)
+                || (self.s.m.is_provably_finite(a, 3) && self.s.m.is_provably_finite(b, 3)));
         let fast = super::shader_opt() & super::FAST_MUL_LEGACY != 0
-            && !self.has_class_check
-            && !self.s.m.may_be_non_finite(a, 3)
-            && !self.s.m.may_be_non_finite(b, 3);
+            && (safe_for_class
+                || (!class_sensitive
+                    && !self.s.m.may_be_non_finite(a, 3)
+                    && !self.s.m.may_be_non_finite(b, 3)));
         legacy_product(&mut self.s.m, c, a, b, fast)
     }
 

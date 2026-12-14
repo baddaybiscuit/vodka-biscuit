@@ -499,6 +499,58 @@ impl Module {
     /// non-finite-producing op (`fdiv`/`v_rcp_f32`, `log2`, `rsqrt`, `exp2`, or
     /// a non-finite constant), traced up to `depth` hops through selects, phis,
     /// bitcasts, negations, and `fabs`.
+    /// Whether `v` is provably a finite `f32` (neither NaN nor ±Inf), traced up
+    /// to `depth` hops through finite-preserving operations.
+    pub(crate) fn is_provably_finite(&self, v: V, depth: u32) -> bool {
+        match v {
+            V::Const(_) => self.f32_value(v).is_some_and(f32::is_finite),
+            V::Inst(idx) => {
+                let inst = &self.insts[idx as usize];
+                match &inst.op {
+                    Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => true,
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        if name == "dx.op.unary.f32" {
+                            match args.first().and_then(|&op| self.int_value(op)) {
+                                // 7 = Saturate: always in [0, 1] (NaN -> 0).
+                                Some(7) => true,
+                                // 6 = FAbs, 22 = Frc
+                                Some(6 | 22) if depth > 0 => {
+                                    args.get(1).is_some_and(|&a| self.is_provably_finite(a, depth - 1))
+                                }
+                                _ => false,
+                            }
+                        } else if name == "dx.op.binary.f32" && depth > 0 {
+                            match args.first().and_then(|&op| self.int_value(op)) {
+                                // 35 = FMax, 36 = FMin
+                                Some(35 | 36) => {
+                                    args.get(1).is_some_and(|&a| self.is_provably_finite(a, depth - 1))
+                                        && args.get(2).is_some_and(|&b| self.is_provably_finite(b, depth - 1))
+                                }
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    Op::Bin(Bin::Sub, a, b)
+                        if depth > 0
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                            && self.f32_value(*a) == Some(0.0) =>
+                    {
+                        self.is_provably_finite(*b, depth - 1)
+                    }
+                    Op::Select(_, t, f) if depth > 0 => {
+                        self.is_provably_finite(*t, depth - 1)
+                            && self.is_provably_finite(*f, depth - 1)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn may_be_non_finite(&self, v: V, depth: u32) -> bool {
         match v {
             V::Const(_) => self.f32_value(v).is_some_and(|x| !x.is_finite()),
