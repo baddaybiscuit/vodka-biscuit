@@ -41,8 +41,10 @@ use std::sync::{OnceLock, RwLock};
 use super::{Buffer, LARGE, Piece, SHADOWS, State, UNIT, slot_address, state, take_units};
 use crate::shadow::Shadow;
 
-/// Slots of the pieces' range for direct-alloc ReBAR buffers (4 GiB of addresses).
-const SLOTS: u32 = 16;
+/// Default slots of the pieces' range for direct-alloc ReBAR buffers (16 * 256 MiB = 4 GiB VA).
+const DEFAULT_SLOTS: u32 = 16;
+/// Maximum configurable slots via `VODKA_DIRECT_ALLOC_SLOTS` (64 * 256 MiB = 16 GiB VA).
+const MAX_SLOTS: u32 = 64;
 /// A shared direct-alloc ReBAR buffer's bytes.
 const SHARED: u64 = 32 << 20;
 /// A piece over this many bytes gets a buffer of its own.
@@ -59,6 +61,15 @@ pub(crate) const TAKEN: u32 = 4;
 struct Config {
     classes: u32,
     most: u64,
+    slots: u32,
+    wide: bool,
+    stats: bool,
+}
+
+fn parse_slots(raw: Option<&str>) -> u32 {
+    raw.and_then(|v| v.trim().parse::<u32>().ok())
+        .map(|n| n.clamp(1, MAX_SLOTS))
+        .unwrap_or(DEFAULT_SLOTS)
 }
 
 fn config() -> Option<&'static Config> {
@@ -68,23 +79,30 @@ fn config() -> Option<&'static Config> {
             if std::env::var("VODKA_DIRECT_ALLOC").as_deref() != Ok("1") {
                 return None;
             }
+            let wide = std::env::var("VODKA_DIRECT_ALLOC_WIDE").as_deref() == Ok("1");
+            let allowed = if wide { UPLOADED | REC64 } else { UPLOADED };
             let classes = std::env::var("VODKA_DIRECT_ALLOC_CLASSES")
                 .ok()
                 .and_then(|v| v.trim().parse::<u32>().ok())
-                .unwrap_or(UPLOADED)
-                & UPLOADED;
+                .unwrap_or(allowed)
+                & allowed;
             let most = std::env::var("VODKA_DIRECT_ALLOC_MAX_MB")
                 .ok()
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .unwrap_or(1024)
                 .saturating_mul(1 << 20);
+            let slots = parse_slots(std::env::var("VODKA_DIRECT_ALLOC_SLOTS").ok().as_deref());
+            let stats = std::env::var("VODKA_DIRECT_ALLOC_STATS").as_deref() == Ok("1");
             tracing::info!(
                 classes,
+                wide,
+                slots,
                 most_mb = most >> 20,
+                stats,
                 "direct-alloc: CPU-written buffer objects get GPU_UPLOAD ReBAR memory \
-                 (VODKA_DIRECT_ALLOC=1; bit 1 uploaded)"
+                 (VODKA_DIRECT_ALLOC=1; bit 1 uploaded, bit 2 rec64 with VODKA_DIRECT_ALLOC_WIDE=1)"
             );
-            Some(Config { classes, most })
+            Some(Config { classes, most, slots, wide, stats })
         })
         .as_ref()
 }
@@ -97,7 +115,7 @@ pub fn on() -> bool {
 /// Bytes of addresses the front end reserves past the pieces' range for
 /// direct-alloc pieces: 0 with the switch off.
 pub fn span() -> usize {
-    if on() { (u64::from(SLOTS) * LARGE) as usize } else { 0 }
+    config().map_or(0, |c| (u64::from(c.slots) * LARGE) as usize)
 }
 
 /// The first slot of the pieces' range that is direct-alloc's; `u32::MAX`
@@ -148,10 +166,21 @@ mod n {
     pub(super) const READ_LOCKS: usize = 19;
     pub(super) const WRITE_LOCKS: usize = 20;
     pub(super) const GPU_WRITTEN: usize = 21;
-    pub(super) const COUNTS: usize = 22;
+    // Direct-alloc miss breakdown and system-RAM fallback bytes (`VODKA_DIRECT_ALLOC_STATS=1`).
+    pub(super) const MISS_UAV: usize = 22;
+    pub(super) const MISS_READBACK: usize = 23;
+    pub(super) const MISS_CACHED: usize = 24;
+    pub(super) const MISS_TEXTURE: usize = 25;
+    pub(super) const MISS_SLOT_FULL: usize = 26;
+    pub(super) const MISS_BUDGET_FULL: usize = 27;
+    pub(super) const MISS_OTHER: usize = 28;
+    pub(super) const SYS_RAM_BYTES: usize = 29;
+    pub(super) const COUNTS: usize = 30;
 }
 
 static FRAME: [AtomicU64; n::COUNTS] = [const { AtomicU64::new(0) }; n::COUNTS];
+/// Cumulative totals across the run for `VODKA_DIRECT_ALLOC_STATS=1`.
+static TOTAL: [AtomicU64; n::COUNTS] = [const { AtomicU64::new(0) }; n::COUNTS];
 /// Live pieces, their bytes, and mapped buffers (now, not per frame).
 static LIVE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static BACKING: AtomicU64 = AtomicU64::new(0);
@@ -164,35 +193,72 @@ pub(crate) fn reserve_backing(bytes: u64, limit: u64) -> Option<windows::core::I
     reservation
 }
 
-fn allocation_eligible(class: u32, bind: u16) -> bool {
-    class == UPLOADED && bind & 0x180 == 0
+fn allocation_eligible(class: u32, bind: u16, wide: bool) -> bool {
+    (class == UPLOADED && bind & 0x180 == 0) || (wide && class == REC64 && bind & 0x80 == 0)
 }
 
 fn add(i: usize, v: u64) {
     FRAME[i].fetch_add(v, Relaxed);
+    TOTAL[i].fetch_add(v, Relaxed);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoomErr {
+    SlotFull,
+    BudgetFull,
+    Other,
+}
+
+fn record_classify_miss(miss: crate::wcheap::RebarMiss, len: usize) {
+    use crate::wcheap::RebarMiss;
+    let bucket = match miss {
+        RebarMiss::Uav => n::MISS_UAV,
+        RebarMiss::Readback => n::MISS_READBACK,
+        RebarMiss::Cached => n::MISS_CACHED,
+        RebarMiss::Texture => n::MISS_TEXTURE,
+        RebarMiss::NoCreation | RebarMiss::CallerMemory => n::MISS_OTHER,
+    };
+    add(bucket, 1);
+    add(n::SYS_RAM_BYTES, len as u64);
 }
 
 /// The creation under way on this thread allocates `len` bytes for buffer
 /// object `object` (its vtable, bind): a direct-alloc ReBAR piece for it, if
-/// its class is eligible ([`crate::wcheap::rebar_class`]) and the card has
+/// its class is eligible ([`crate::wcheap::rebar_classify`]) and the card has
 /// room. Returns the system copy (the object's `+0x18`, the CPU mapping) and
 /// the piece's address (its `+0x38`). `None`: fall back to the title's
 /// allocator.
 pub fn make(object: usize, vtable: usize, len: usize, bind: u16) -> Option<(usize, u64)> {
     let config = active()?;
-    let class = crate::wcheap::rebar_class()?;
-    if config.classes & class == 0 || !allocation_eligible(class, bind) {
+    let class = match crate::wcheap::rebar_classify() {
+        Ok(c) => c,
+        Err(miss) => {
+            record_classify_miss(miss, len);
+            return None;
+        }
+    };
+    if config.classes & class == 0 || !allocation_eligible(class, bind, config.wide) {
         add(n::OFF_CLASS, 1);
+        if class == TAKEN || bind & 0x180 != 0 {
+            add(n::MISS_UAV, 1);
+        } else {
+            add(n::MISS_OTHER, 1);
+        }
+        add(n::SYS_RAM_BYTES, len as u64);
         return None;
     }
-    let plen = (len as u64).max(1).checked_next_multiple_of(UNIT)?;
+    let Some(plen) = (len as u64).max(1).checked_next_multiple_of(UNIT) else {
+        add(n::MISS_OTHER, 1);
+        add(n::SYS_RAM_BYTES, len as u64);
+        return None;
+    };
     let ci = class.trailing_zeros() as usize;
     let made = {
         let mut g = state();
         let s = g.get_or_insert_with(State::default);
         s.settle();
         match room(s, plen, config.most) {
-            Some((slot, offset, map)) => {
+            Ok((slot, offset, map)) => {
                 let address = slot_address(slot) + offset;
                 let system = map + offset as usize;
                 s.next_id += 1;
@@ -223,19 +289,25 @@ pub fn make(object: usize, vtable: usize, len: usize, bind: u16) -> Option<(usiz
                 s.by_object.insert(object, address);
                 LIVE[0].fetch_add(1, Relaxed);
                 LIVE[1].fetch_add(plen, Relaxed);
-                Some((system, address))
+                Ok((system, address))
             }
-            None => None,
+            Err(err) => Err(err),
         }
     };
     match made {
-        Some(m) => {
+        Ok(m) => {
             add(n::MADE + ci, 1);
             add(n::MADE_BYTES + ci, plen);
             Some(m)
         }
-        None => {
+        Err(err) => {
             add(n::NO_ROOM, 1);
+            match err {
+                RoomErr::SlotFull => add(n::MISS_SLOT_FULL, 1),
+                RoomErr::BudgetFull => add(n::MISS_BUDGET_FULL, 1),
+                RoomErr::Other => add(n::MISS_OTHER, 1),
+            }
+            add(n::SYS_RAM_BYTES, len as u64);
             None
         }
     }
@@ -243,13 +315,16 @@ pub fn make(object: usize, vtable: usize, len: usize, bind: u16) -> Option<(usiz
 
 /// Room for a direct-alloc piece of `len` bytes: its slot, offset, and its
 /// buffer's mapping.
-fn room(s: &mut State, len: u64, limit: u64) -> Option<(u32, u64, usize)> {
+fn room(s: &mut State, len: u64, limit: u64) -> Result<(u32, u64, usize), RoomErr> {
     if len > OWN_OVER {
-        let size = len.checked_add(TAIL)?.checked_next_multiple_of(1 << 16)?;
-        let slots = u32::try_from(size.div_ceil(LARGE)).ok()?;
+        let size = len
+            .checked_add(TAIL)
+            .and_then(|v| v.checked_next_multiple_of(1 << 16))
+            .ok_or(RoomErr::Other)?;
+        let slots = u32::try_from(size.div_ceil(LARGE)).map_err(|_| RoomErr::SlotFull)?;
         let slot = new_buffer(s, slots, size, false, limit)?;
-        let map = s.buffers.get(&slot)?.rebar?;
-        return Some((slot, 0, map));
+        let map = s.buffers.get(&slot).and_then(|b| b.rebar).ok_or(RoomErr::Other)?;
+        return Ok((slot, 0, map));
     }
     let n = (len / UNIT) as u32;
     let mut found = None;
@@ -264,18 +339,19 @@ fn room(s: &mut State, len: u64, limit: u64) -> Option<(u32, u64, usize)> {
         Some(f) => f,
         None => {
             let slot = new_buffer(s, 1, SHARED, true, limit)?;
-            let b = s.buffers.get_mut(&slot)?;
-            let map = b.rebar?;
-            (slot, take_units(b.free.as_mut()?, n)?, map)
+            let b = s.buffers.get_mut(&slot).ok_or(RoomErr::Other)?;
+            let map = b.rebar.ok_or(RoomErr::Other)?;
+            let free = b.free.as_mut().ok_or(RoomErr::Other)?;
+            (slot, take_units(free, n).ok_or(RoomErr::Other)?, map)
         }
     };
-    Some((slot, u64::from(first) * UNIT, map))
+    Ok((slot, u64::from(first) * UNIT, map))
 }
 
 /// A direct-alloc buffer of `slots` slots and `size` bytes in CPU-mapped
 /// card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`), its host copy object over its
 /// slots' addresses; `shared` with all its units free.
-fn new_buffer(s: &mut State, slots: u32, size: u64, shared: bool, limit: u64) -> Option<u32> {
+fn new_buffer(s: &mut State, slots: u32, size: u64, shared: bool, limit: u64) -> Result<u32, RoomErr> {
     let total = (super::RANGE[1].load(Relaxed) / LARGE) as usize;
     if s.taken.len() < total {
         s.taken.resize(total, false);
@@ -290,10 +366,19 @@ fn new_buffer(s: &mut State, slots: u32, size: u64, shared: bool, limit: u64) ->
             break;
         }
     }
-    let slot = at?;
-    let host = crate::host::host()?;
-    let (resource, data) =
-        host.card_mapped_buffer_budgeted(crate::hostmem::Pool::Copies, size, false, Some(limit))?;
+    let slot = at.ok_or(RoomErr::SlotFull)?;
+    let host = crate::host::host().ok_or(RoomErr::Other)?;
+    let over_before = FRAME[n::OVER_BUDGET].load(Relaxed);
+    let Some((resource, data)) =
+        host.card_mapped_buffer_budgeted(crate::hostmem::Pool::Copies, size, false, Some(limit))
+    else {
+        let over_after = FRAME[n::OVER_BUDGET].load(Relaxed);
+        return Err(if over_after > over_before || BACKING.load(Relaxed).saturating_add(size) > limit {
+            RoomErr::BudgetFull
+        } else {
+            RoomErr::Other
+        });
+    };
     let start = slot_address(slot);
     crate::host::name(&resource, || format!("direct-alloc pieces {start:#x}+{size:#x}"));
     let shadow = std::sync::Arc::new(Shadow::pieces(resource.clone(), start, size));
@@ -311,7 +396,7 @@ fn new_buffer(s: &mut State, slots: u32, size: u64, shared: bool, limit: u64) ->
     let free = shared.then(|| std::collections::BTreeMap::from([(0u32, ((size - TAIL) / UNIT) as u32)]));
     s.buffers.insert(slot, Buffer { resource, slots, free, sparse: None, rebar: Some(data as usize) });
     LIVE[2].fetch_add(1, Relaxed);
-    Some(slot)
+    Ok(slot)
 }
 
 /// A direct-alloc buffer of its own is dropped (`super::State::settle`): its
@@ -383,41 +468,91 @@ pub(crate) fn locked(read: bool) {
     add(if read { n::READ_LOCKS } else { n::WRITE_LOCKS }, 1);
 }
 
-/// The second's line (`crate::host`), with the switch on.
-#[allow(dead_code)]
+/// Snapshot of cumulative direct-alloc counters (`VODKA_DIRECT_ALLOC_STATS=1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StatsSnapshot {
+    pub hits_uploaded: u64,
+    pub hits_rec64: u64,
+    pub hits_taken: u64,
+    pub rebar_bytes: u64,
+    pub sys_ram_bytes: u64,
+    pub miss_uav: u64,
+    pub miss_readback: u64,
+    pub miss_cached: u64,
+    pub miss_texture: u64,
+    pub miss_slot_full: u64,
+    pub miss_budget_full: u64,
+    pub miss_other: u64,
+}
+
+pub(crate) fn stats_snapshot() -> StatsSnapshot {
+    let t = |i: usize| TOTAL[i].load(Relaxed);
+    StatsSnapshot {
+        hits_uploaded: t(n::MADE),
+        hits_rec64: t(n::MADE + 1),
+        hits_taken: t(n::MADE + 2),
+        rebar_bytes: t(n::MADE_BYTES) + t(n::MADE_BYTES + 1) + t(n::MADE_BYTES + 2),
+        sys_ram_bytes: t(n::SYS_RAM_BYTES),
+        miss_uav: t(n::MISS_UAV),
+        miss_readback: t(n::MISS_READBACK),
+        miss_cached: t(n::MISS_CACHED),
+        miss_texture: t(n::MISS_TEXTURE),
+        miss_slot_full: t(n::MISS_SLOT_FULL),
+        miss_budget_full: t(n::MISS_BUDGET_FULL),
+        miss_other: t(n::MISS_OTHER),
+    }
+}
+
+/// The second's line (`crate::host`), when `VODKA_DIRECT_ALLOC=1` and
+/// `VODKA_DIRECT_ALLOC_STATS=1` (or diagnostics builds).
 pub(crate) fn report(frames: f64) {
-    if !on() {
+    let Some(cfg) = config() else {
+        return;
+    };
+    if !cfg.stats && !cfg!(feature = "diagnostics") {
         return;
     }
     let c: [u64; n::COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
     let f = |v: u64| v as f64 / frames.max(1.0);
     let mb = |v: u64| v as f64 / 1e6 / frames.max(1.0);
     let live = LIVE.each_ref().map(|v| v.load(Relaxed));
+    let tot = stats_snapshot();
+    let tot_hits = tot.hits_uploaded + tot.hits_rec64 + tot.hits_taken;
+    let tot_misses = tot.miss_uav
+        + tot.miss_readback
+        + tot.miss_cached
+        + tot.miss_texture
+        + tot.miss_slot_full
+        + tot.miss_budget_full
+        + tot.miss_other;
     tracing::info!(
-        "direct-alloc per frame: made {:.1} uploaded ({:.3} MB), {:.1} rec64 ({:.3} MB), {:.1} taken ({:.3} MB); freed {:.1} \
-         ({:.3} MB); refused: {:.1} class unavailable, {:.1} over budget out of {:.1} allocation failures; layer reads through the mapping {:.1} \
-         ({:.3} MB: fills {:.1}, constant views {:.1}, rects {:.1}, headers {:.1}, packed indices {:.1}, maps {:.1}); \
-         layer writes sent to the mapping {:.1}; title locks {:.1} write, {:.1} read; shader writes declared {:.1}; \
-         live {} pieces, {:.1} MB in {} mapped buffers; {:.1} MB backing including retired buffers",
+        "direct-alloc stats: total hits {} (uploaded {}, rec64 {}, taken {}) {:.1} MB ReBAR vs {:.1} MB sysRAM; \
+         misses {} (uav {}, readback {}, cached {}, texture {}, slot_full {}, budget_full {}, other {}); \
+         per frame: made {:.1} uploaded ({:.3} MB), {:.1} rec64 ({:.3} MB), freed {:.1} ({:.3} MB); \
+         reads {:.1} ({:.3} MB), writes {:.1}, locks {:.1}W/{:.1}R, shader_writes {:.1}; \
+         live {} pieces ({:.1} MB in {} slabs, slots={}), {:.1} MB backing",
+        tot_hits,
+        tot.hits_uploaded,
+        tot.hits_rec64,
+        tot.hits_taken,
+        tot.rebar_bytes as f64 / 1e6,
+        tot.sys_ram_bytes as f64 / 1e6,
+        tot_misses,
+        tot.miss_uav,
+        tot.miss_readback,
+        tot.miss_cached,
+        tot.miss_texture,
+        tot.miss_slot_full,
+        tot.miss_budget_full,
+        tot.miss_other,
         f(c[n::MADE]),
         mb(c[n::MADE_BYTES]),
         f(c[n::MADE + 1]),
         mb(c[n::MADE_BYTES + 1]),
-        f(c[n::MADE + 2]),
-        mb(c[n::MADE_BYTES + 2]),
         f(c[n::FREED]),
         mb(c[n::FREED_BYTES]),
-        f(c[n::OFF_CLASS]),
-        f(c[n::OVER_BUDGET]),
-        f(c[n::NO_ROOM]),
         f((0..6).map(|i| c[n::READS + i]).sum()),
         mb(c[n::READ_BYTES]),
-        f(c[n::READS]),
-        f(c[n::READS + 1]),
-        f(c[n::READS + 2]),
-        f(c[n::READS + 3]),
-        f(c[n::READS + 4]),
-        f(c[n::READS + 5]),
         f(c[n::WRITES_TAKEN]),
         f(c[n::WRITE_LOCKS]),
         f(c[n::READ_LOCKS]),
@@ -425,18 +560,29 @@ pub(crate) fn report(frames: f64) {
         live[0],
         live[1] as f64 / 1e6,
         live[2],
+        cfg.slots,
         BACKING.load(Relaxed) as f64 / 1e6,
     );
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{REC64, TAKEN, UPLOADED};
-    use crate::wcheap::{create_ended, creating, object_rings_making, rebar_class, ring_filling, taken_rings_making};
+    use super::{DEFAULT_SLOTS, MAX_SLOTS, REC64, TAKEN, UPLOADED, parse_slots};
+    use crate::wcheap::{
+        RebarMiss, create_ended, creating, object_rings_making, rebar_class, rebar_classify, ring_filling,
+        taken_rings_making,
+    };
 
     fn class(bind: u16, mem_flags: u16, allocates: bool) -> Option<u32> {
         creating(bind, mem_flags, allocates, false);
         let c = rebar_class();
+        create_ended(false);
+        c
+    }
+
+    fn classify(bind: u16, mem_flags: u16, allocates: bool) -> Result<u32, RebarMiss> {
+        creating(bind, mem_flags, allocates, false);
+        let c = rebar_classify();
         create_ended(false);
         c
     }
@@ -449,14 +595,14 @@ mod tests {
         // GPU-write bind outside rings -> TAKEN.
         assert_eq!(class(0x80, 0x0, true), Some(TAKEN));
         assert_eq!(class(0x104, 0x0, true), Some(TAKEN));
-        // Caller-provided memory, non-WC heap (CPU cached), texture, readback mark -> None (fallback).
-        assert_eq!(class(0x1, 0x0, false), None);
-        assert_eq!(class(0x1, 0x2, true), None);
-        assert_eq!(class(0x1, 0x980, true), None);
-        assert_eq!(class(0x1, 0x10, true), None);
-        // Mirrored ring member with GPU-write bind -> None; regular uploaded ring member -> UPLOADED.
+        // Caller-provided memory, non-WC heap (CPU cached), texture, readback mark -> specific RebarMiss.
+        assert_eq!(classify(0x1, 0x0, false), Err(RebarMiss::CallerMemory));
+        assert_eq!(classify(0x1, 0x2, true), Err(RebarMiss::Cached));
+        assert_eq!(classify(0x1, 0x980, true), Err(RebarMiss::Texture));
+        assert_eq!(classify(0x1, 0x10, true), Err(RebarMiss::Readback));
+        // Mirrored ring member with GPU-write bind -> Uav miss; regular uploaded ring member -> UPLOADED.
         ring_filling(true);
-        assert_eq!(class(0x80, 0x0, true), None);
+        assert_eq!(classify(0x80, 0x0, true), Err(RebarMiss::Uav));
         assert_eq!(class(0x1, 0x0, true), Some(UPLOADED));
         // rec64 ring -> REC64.
         object_rings_making(true);
@@ -467,17 +613,52 @@ mod tests {
         assert_eq!(class(0x80, 0x0, true), Some(TAKEN));
         taken_rings_making(false);
         ring_filling(false);
-        // No creation under way -> None.
+        // No creation under way -> NoCreation.
+        assert_eq!(rebar_classify(), Err(RebarMiss::NoCreation));
         assert_eq!(rebar_class(), None);
     }
 
     #[test]
     fn allocation_excludes_gpu_write_candidates() {
-        assert!(super::allocation_eligible(UPLOADED, 0x4));
-        assert!(!super::allocation_eligible(UPLOADED, 0x102));
-        assert!(!super::allocation_eligible(UPLOADED, 0x80));
-        assert!(!super::allocation_eligible(REC64, 0x108));
-        assert!(!super::allocation_eligible(TAKEN, 0x104));
+        // Default mode (wide = false): only UPLOADED without UAV/copy-dest.
+        assert!(super::allocation_eligible(UPLOADED, 0x4, false));
+        assert!(!super::allocation_eligible(UPLOADED, 0x102, false));
+        assert!(!super::allocation_eligible(UPLOADED, 0x80, false));
+        assert!(!super::allocation_eligible(REC64, 0x108, false));
+        assert!(!super::allocation_eligible(TAKEN, 0x104, false));
+        // Wide mode (VODKA_DIRECT_ALLOC_WIDE=1): admits REC64 (copy-dest 0x100 unused by GPU),
+        // still excludes UAV (0x80) and TAKEN.
+        assert!(super::allocation_eligible(REC64, 0x108, true));
+        assert!(!super::allocation_eligible(REC64, 0x188, true));
+        assert!(!super::allocation_eligible(TAKEN, 0x104, true));
+    }
+
+    #[test]
+    fn slots_parser_clamps_and_defaults() {
+        assert_eq!(parse_slots(None), DEFAULT_SLOTS);
+        assert_eq!(parse_slots(Some("")), DEFAULT_SLOTS);
+        assert_eq!(parse_slots(Some("bad")), DEFAULT_SLOTS);
+        assert_eq!(parse_slots(Some("0")), 1);
+        assert_eq!(parse_slots(Some("32")), 32);
+        assert_eq!(parse_slots(Some("64")), 64);
+        assert_eq!(parse_slots(Some("999")), MAX_SLOTS);
+    }
+
+    #[test]
+    fn stats_record_classify_misses_and_bytes() {
+        let before = super::stats_snapshot();
+        super::record_classify_miss(RebarMiss::Uav, 4096);
+        super::record_classify_miss(RebarMiss::Readback, 2048);
+        super::record_classify_miss(RebarMiss::Cached, 1024);
+        super::record_classify_miss(RebarMiss::Texture, 8192);
+        super::record_classify_miss(RebarMiss::CallerMemory, 512);
+        let after = super::stats_snapshot();
+        assert_eq!(after.miss_uav - before.miss_uav, 1);
+        assert_eq!(after.miss_readback - before.miss_readback, 1);
+        assert_eq!(after.miss_cached - before.miss_cached, 1);
+        assert_eq!(after.miss_texture - before.miss_texture, 1);
+        assert_eq!(after.miss_other - before.miss_other, 1);
+        assert_eq!(after.sys_ram_bytes - before.sys_ram_bytes, 4096 + 2048 + 1024 + 8192 + 512);
     }
 
     #[test]

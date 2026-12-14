@@ -191,23 +191,57 @@ pub fn creating(bind: u16, mem_flags: u16, allocates: bool, initial_data: bool) 
     OBJECT.with(|o| o.borrow_mut().take());
 }
 
+/// Why a buffer creation was not classified as a direct-alloc ReBAR candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RebarMiss {
+    /// No `gbuf_create_resource` creation under way on this thread.
+    NoCreation,
+    /// Caller supplied existing memory (`init->memory != 0`).
+    CallerMemory,
+    /// Non-WC heap (CPU-cached, `cpu_kind > 1`).
+    Cached,
+    /// Texture resource (`mem_flags & 0x1F80 == 0x980`).
+    Texture,
+    /// Readback mark (`(mem_flags >> 3) & 2 != 0`).
+    Readback,
+    /// GPU-write / UAV bind on a non-taken ring member.
+    Uav,
+}
+
+/// `VODKA_DIRECT_ALLOC` (`crate::pieces::rebar`): classify the creation under
+/// way on this thread before it allocates, returning either a class bit
+/// (`UPLOADED`, `REC64`, `TAKEN`) or the specific [`RebarMiss`] reason it falls
+/// back to the title's allocator.
+pub(crate) fn rebar_classify() -> Result<u32, RebarMiss> {
+    use crate::pieces::rebar::{REC64, TAKEN, UPLOADED};
+    let Some(c) = CREATING.with(Cell::get) else {
+        return Err(RebarMiss::NoCreation);
+    };
+    if !c.allocates {
+        return Err(RebarMiss::CallerMemory);
+    }
+    if c.mem_flags & 0x1F80 == 0x980 {
+        return Err(RebarMiss::Texture);
+    }
+    if (c.mem_flags >> 3) & 2 != 0 {
+        return Err(RebarMiss::Readback);
+    }
+    if c.mem_flags & 3 > 1 {
+        return Err(RebarMiss::Cached);
+    }
+    if take_bind(class_bind(&c)) {
+        return if !c.ring || c.taken_ring { Ok(TAKEN) } else { Err(RebarMiss::Uav) };
+    }
+    Ok(if c.object_ring { REC64 } else { UPLOADED })
+}
+
 /// `VODKA_DIRECT_ALLOC` (`crate::pieces::rebar`): the class of the creation
 /// under way on this thread, asked before it allocates, as a bit of
 /// `VODKA_DIRECT_ALLOC_CLASSES` (`UPLOADED`, `REC64`, `TAKEN`); `None` where
-/// its memory is to come from the title's allocator as before: no creation,
-/// memory the caller gives, another heap than the write-combined one, a
-/// texture, the readback mark (the CPU reads it), or a GPU-write bind on a
-/// ring member of a ring whose members are not taken.
+/// its memory is to come from the title's allocator as before.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn rebar_class() -> Option<u32> {
-    use crate::pieces::rebar::{REC64, TAKEN, UPLOADED};
-    let c = CREATING.with(Cell::get)?;
-    if !c.allocates || c.mem_flags & 3 > 1 || c.mem_flags & 0x1F80 == 0x980 || (c.mem_flags >> 3) & 2 != 0 {
-        return None;
-    }
-    if take_bind(class_bind(&c)) {
-        return (!c.ring || c.taken_ring).then_some(TAKEN);
-    }
-    Some(if c.object_ring { REC64 } else { UPLOADED })
+    rebar_classify().ok()
 }
 
 /// Why a candidate of the creation under way is not taken (diagnostics).
