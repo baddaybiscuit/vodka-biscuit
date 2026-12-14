@@ -54,6 +54,15 @@ fn build_id() {
 /// A replacement's stage names and dxc's target profiles.
 const STAGES: [(&str, &str); 4] = [("compute", "cs_6_6"), ("pixel", "ps_6_6"), ("vertex", "vs_6_6"), ("mesh", "ms_6_6")];
 
+/// Opt-in fixed foliage/PBR mesh replacements (`VODKA_MESH_REPLACE_OPT=1`),
+/// compiled from `shaders/disabled/` into `shader-replace/mesh-opt/`.
+const MESH_OPT_SHADERS: [&str; 4] = [
+    "89a622617919c92a.mesh",
+    "a6a6702e5c2a8ba9.mesh",
+    "adc5c689b0552cc2.mesh",
+    "b7a81f5b96f4ca93.mesh",
+];
+
 /// The target profile of a file named `<16 hex>.<stage>` (without its
 /// extension); `None` for any other name.
 fn profile(name: &str) -> Option<&'static str> {
@@ -146,6 +155,14 @@ fn stage_replacements(out: &Path, built: &[PathBuf]) {
         let sidecar = out.join("nvidia-od").join("191ecaed66eea3b1.compute.dxil");
         if sidecar.is_file() {
             stage(&dir.join("nvidia-od"), &[sidecar]);
+        }
+        let mesh_opt: Vec<PathBuf> = MESH_OPT_SHADERS
+            .iter()
+            .map(|name| out.join("mesh-opt").join(format!("{name}.dxil")))
+            .filter(|p| p.is_file())
+            .collect();
+        if !mesh_opt.is_empty() {
+            stage(&dir.join("mesh-opt"), &mesh_opt);
         }
     }
 }
@@ -243,6 +260,33 @@ fn replacements() {
             if !fresh(&od) {
                 jobs.push((path.as_path(), od, profile, "-Od"));
             }
+        }
+    }
+    let mut mesh_opt_sources: Vec<PathBuf> = Vec::new();
+    let disabled_dir = shaders.join("disabled");
+    if disabled_dir.is_dir() {
+        let mesh_opt_out = out.join("mesh-opt");
+        std::fs::create_dir_all(&mesh_opt_out).unwrap_or_else(|e| panic!("{}: {e}", mesh_opt_out.display()));
+        println!("cargo:rerun-if-changed={}", mesh_opt_out.display());
+        for name in MESH_OPT_SHADERS {
+            let path = disabled_dir.join(format!("{name}.hlsl"));
+            if path.is_file() {
+                mesh_opt_sources.push(path);
+            }
+        }
+    }
+    for path in &mesh_opt_sources {
+        let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(profile) = profile(name) else {
+            continue;
+        };
+        let from = modified(path);
+        let to = out.join("mesh-opt").join(format!("{name}.dxil"));
+        let fresh = modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
+        if !fresh {
+            jobs.push((path.as_path(), to, profile, "-O3"));
         }
     }
     compile_pending(jobs, &mut failed);

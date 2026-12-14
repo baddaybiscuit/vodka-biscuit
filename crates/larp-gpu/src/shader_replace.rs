@@ -405,12 +405,43 @@ fn folder() -> Result<PathBuf, String> {
 
 include!("retired_shaders.rs");
 
+/// Opt-in fixed foliage/PBR mesh replacements (`VODKA_MESH_REPLACE_OPT=1`),
+/// loaded from `shader-replace/mesh-opt/` when enabled.
+const MESH_OPT_KEYS: [ReplacementKey; 4] = [
+    (ReplacementHash(0x89a6_2261_7919_c92a), "mesh"),
+    (ReplacementHash(0xa6a6_702e_5c2a_8ba9), "mesh"),
+    (ReplacementHash(0xadc5_c689_b055_2cc2), "mesh"),
+    (ReplacementHash(0xb7a8_1f5b_96f4_ca93), "mesh"),
+];
+
+/// Parses `VODKA_MESH_REPLACE_OPT` (default off).
+fn mesh_replace_opt_setting(raw: Option<&str>) -> bool {
+    matches!(raw.map(str::trim), Some("1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON"))
+}
+
+/// Opt-in (`VODKA_MESH_REPLACE_OPT=1`, default off): enable the 4 fixed
+/// foliage/PBR mesh replacement shaders from `shader-replace/mesh-opt/`.
+pub(crate) fn mesh_replace_opt_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = mesh_replace_opt_setting(std::env::var("VODKA_MESH_REPLACE_OPT").ok().as_deref());
+        if on {
+            tracing::info!("shader_replace: opt-in fixed mesh replacements enabled (VODKA_MESH_REPLACE_OPT=1)");
+        }
+        on
+    })
+}
+
 /// Whether `name` (`<hash>.<stage>.<extension>`) belongs to a retired replacement.
 fn retired(name: &str) -> bool {
     RETIRED.iter().any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
 }
 
 fn read(dir: &Path) -> Result<Replacements, String> {
+    read_with_mesh_opt(dir, mesh_replace_opt_enabled())
+}
+
+fn read_with_mesh_opt(dir: &Path, mesh_opt: bool) -> Result<Replacements, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
     let entries = std::fs::read_dir(dir)
@@ -434,6 +465,33 @@ fn read(dir: &Path) -> Result<Replacements, String> {
                 refused += 1;
                 tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
             }
+        }
+    }
+    if mesh_opt {
+        let opt_dir = dir.join("mesh-opt");
+        if opt_dir.is_dir() {
+            for &opt_key in &MESH_OPT_KEYS {
+                let path = opt_dir.join(format!("{}.{}.dxil", opt_key.0, opt_key.1));
+                if !path.is_file() {
+                    continue;
+                }
+                match load(&path) {
+                    Ok((key, file)) if key == opt_key => {
+                        tracing::info!(file = %path.display(), "shader replacement loaded via VODKA_MESH_REPLACE_OPT=1");
+                        files.insert(key, file);
+                    }
+                    Ok(_) => {
+                        refused += 1;
+                        tracing::warn!(file = %path.display(), "opt-in mesh replacement key mismatch; skipped");
+                    }
+                    Err(why) => {
+                        refused += 1;
+                        tracing::warn!(file = %path.display(), "opt-in mesh replacement refused: {why}; the translation is used");
+                    }
+                }
+            }
+        } else {
+            tracing::warn!(dir = %opt_dir.display(), "VODKA_MESH_REPLACE_OPT=1 set, but mesh-opt/ folder not found");
         }
     }
     for path in declarations {
@@ -1245,5 +1303,52 @@ mod tests {
         for invalid in ["0000CAED66EEA3B1", "0000caed66eea3", "0000caed66eea3bZ"] {
             assert!(ReplacementHash::parse(invalid).is_none());
         }
+    }
+
+    #[test]
+    fn mesh_replace_opt_setting_parses_default_off_and_truthy_values() {
+        assert!(!super::mesh_replace_opt_setting(None));
+        for off in ["", "0", "false", "FALSE", "no", "off", " 0 ", "2"] {
+            assert!(!super::mesh_replace_opt_setting(Some(off)), "expected off for {off:?}");
+        }
+        for on in ["1", " 1 ", "true", "TRUE", "yes", "YES", "on", "ON"] {
+            assert!(super::mesh_replace_opt_setting(Some(on)), "expected on for {on:?}");
+        }
+    }
+
+    #[test]
+    fn mesh_replace_opt_gating_keeps_default_off_and_loads_from_mesh_opt_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-mesh-opt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(dir.join("mesh-opt")).unwrap();
+
+        // Top-level retired files must still be skipped regardless of mesh_opt.
+        let sample_name = format!("{}.{}.dxil", super::MESH_OPT_KEYS[0].0, super::MESH_OPT_KEYS[0].1);
+        std::fs::write(dir.join(&sample_name), b"stale v0.4.8 broken dxil").unwrap();
+        // Put a non-DXIL file in mesh-opt/ to verify refused handling does not panic.
+        std::fs::write(dir.join("mesh-opt").join(&sample_name), b"not a dxil container").unwrap();
+
+        let off = super::read_with_mesh_opt(&dir, false).unwrap();
+        assert!(off.files.is_empty(), "default off must not load any mesh-opt or retired shaders");
+
+        let on_invalid = super::read_with_mesh_opt(&dir, true).unwrap();
+        assert!(on_invalid.files.is_empty(), "invalid container in mesh-opt/ must be refused");
+
+        // Verify all 4 fixed mesh hashes are registered in MESH_OPT_KEYS.
+        let expected_hashes = [
+            "89a622617919c92a",
+            "a6a6702e5c2a8ba9",
+            "adc5c689b0552cc2",
+            "b7a81f5b96f4ca93",
+        ];
+        let actual: Vec<String> = super::MESH_OPT_KEYS.iter().map(|(h, _)| h.to_string()).collect();
+        assert_eq!(actual, expected_hashes);
+        assert!(super::MESH_OPT_KEYS.iter().all(|(_, stage)| *stage == "mesh"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
