@@ -118,6 +118,10 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::shadow::Shadow;
 
+/// `VODKA_DIRECT_ALLOC=1`: pieces whose system copy is their buffer's
+/// CPU mapping in card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`).
+pub mod rebar;
+
 /// A large buffer's bytes, and a slot of the address range.
 pub(crate) const LARGE: u64 = 256 << 20;
 /// The bytes at the end of every buffer no piece takes.
@@ -232,6 +236,8 @@ struct Piece {
     /// The chunks of its buffer it lies on, where the buffer is a reserved
     /// one: they keep their memory while this is held.
     span: Option<crate::sparse::Span>,
+    /// A direct-alloc ReBAR piece ([`rebar`]): its system copy is its buffer's mapping.
+    rebar: bool,
     /// A bind was answered from it (diagnostics).
     #[cfg(feature = "diagnostics")]
     bound: bool,
@@ -253,6 +259,8 @@ struct Buffer {
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
+    /// A direct-alloc ReBAR buffer's CPU mapping (`rebar`), None for streamed buffers.
+    rebar: Option<usize>,
 }
 
 /// What waits for the submissions started at a release to finish.
@@ -361,6 +369,7 @@ impl State {
                         crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
                         // Lists not yet run that still hold the host copy
                         // keep the buffer.
+                        rebar::dropped(&b);
                         drop(b);
                     }
                 }
@@ -368,10 +377,11 @@ impl State {
         }
     }
 
-    /// The first run of `n` free slots.
+    /// The first run of `n` free slots (streamed slots only).
     fn free_slots(&self, n: u32) -> Option<u32> {
         let mut run = 0;
-        for (i, &t) in self.taken.iter().enumerate() {
+        let streamed = (rebar::first_slot() as usize).min(self.taken.len());
+        for (i, &t) in self.taken[..streamed].iter().enumerate() {
             run = if t { 0 } else { run + 1 };
             if run == n {
                 return Some(i as u32 + 1 - n);
@@ -436,7 +446,7 @@ impl State {
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
-        self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
+        self.buffers.insert(slot, Buffer { resource, slots, free, sparse, rebar: None });
         if large {
             self.large_made += 1;
             add(LARGE_MADE, 1);
@@ -459,6 +469,9 @@ impl State {
         let n = (len / UNIT) as u32;
         let mut found = None;
         for (&slot, b) in &mut self.buffers {
+            if b.rebar.is_some() {
+                continue;
+            }
             let Some(free) = b.free.as_mut() else { continue };
             if let Some(first) = take_units(free, n) {
                 found = Some((slot, first));
@@ -654,8 +667,13 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         if let Some(s) = state().as_mut()
             && let Some(old) = s.by_object.get(&object).copied()
         {
-            s.release(old);
-            add(REMADE, 1);
+            // A direct-alloc ReBAR piece is released by its memory's free alone.
+            if s.pieces.get(&old).is_some_and(|p| p.rebar) {
+                s.by_object.remove(&object);
+            } else {
+                s.release(old);
+                add(REMADE, 1);
+            }
         }
         return None;
     }
@@ -671,8 +689,12 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         // The same object made again with no end between: its piece is
         // not the title's any more.
         if let Some(&old) = s.by_object.get(&object) {
-            s.release(old);
-            add(REMADE, 1);
+            if s.pieces.get(&old).is_some_and(|p| p.rebar) {
+                s.by_object.remove(&object);
+            } else {
+                s.release(old);
+                add(REMADE, 1);
+            }
         }
         let meeting = s.meeting(system, system + len.max(1));
         let over = !meeting.is_empty();
@@ -713,6 +735,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 kind,
                 written: false,
                 span,
+                rebar: false,
                 #[cfg(feature = "diagnostics")]
                 bound: false,
             },
@@ -753,6 +776,10 @@ pub fn ended(object: usize, system: usize) {
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
     match s.by_object.get(&object).copied() {
+        // A direct-alloc ReBAR piece is released by its memory's free ([`rebar::freed`]).
+        Some(address) if s.pieces.get(&address).is_some_and(|p| p.rebar) => {
+            s.by_object.remove(&object);
+        }
         Some(address) => {
             s.release(address);
             add(ENDED, 1);
@@ -972,15 +999,17 @@ pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
         return at;
     };
     add(READS + reader as usize, 1);
-    if p.written {
+    if p.rebar {
+        rebar::read(reader, len);
+    } else if p.written {
         add(READS_WRITTEN + reader as usize, 1);
     }
     p.system as u64 + (at - a)
 }
 
 /// [`readable`] for a piece no program was declared to write: None for
-/// the address of one that was (its bytes on the card are not the system
-/// copy's).
+/// the address of one that was, or one backed by ReBAR. Keep its GPU
+/// constant view instead of reading a mapping without a completion guarantee.
 pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u64> {
     if !holds(at, len) {
         return Some(at);
@@ -990,7 +1019,7 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
         add(READ_NO_PIECE, 1);
         return Some(at);
     };
-    if p.written {
+    if p.rebar || p.written {
         return None;
     }
     add(READS + reader as usize, 1);
@@ -1010,6 +1039,9 @@ pub(crate) fn gpu_written(address: u64, len: u64) {
     };
     let Some(p) = s.pieces.get_mut(&a) else { return };
     p.written = true;
+    if p.rebar {
+        rebar::gpu_written();
+    }
     #[cfg(feature = "diagnostics")]
     {
         WRITERS.note(std::panic::Location::caller(), 1);

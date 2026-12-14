@@ -228,12 +228,10 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
 fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
-    // SAFETY: a COM object of ours, its first field its method table; the
-    // `IUnknown` made here owns the reference it was made with.
-    let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
+    let counter = &BYTES[pool as usize][place as usize];
     // Counted first: the host may release the tag at once on a refusal.
-    add(pool, place, bytes);
+    counter.fetch_add(bytes, Ordering::Relaxed);
+    let unknown = Tag::counted(counter, bytes);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own and releases it when it destroys the object.
     if let Err(e) = unsafe { object.SetPrivateDataInterface(&KEY, &unknown) } {
@@ -244,15 +242,14 @@ fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
     }
 }
 
-/// A counted object's pool, place and bytes: private data of the object, a
+/// A counted object's counter and bytes: private data of the object, a
 /// minimal COM object (its first field the table of `IUnknown`'s three
 /// methods) whose last release takes the bytes out.
 #[repr(C)]
 struct Tag {
     methods: &'static Methods,
     refs: AtomicU32,
-    pool: Pool,
-    place: Place,
+    counter: &'static AtomicU64,
     bytes: u64,
 }
 
@@ -268,7 +265,24 @@ static METHODS: Methods = Methods { query: Tag::query, add_ref: Tag::add_ref, re
 /// The key of a [`Tag`] in an object's private data.
 const KEY: GUID = GUID::from_u128(0x2b7e_41c9_d305_4a86_b1f2_6c0e_93a5_d71b);
 
+/// Reserve backing bytes before creation. Attach the returned tag to the
+/// backing object so the reservation survives every reference to it.
+pub(crate) fn reserve(counter: &'static AtomicU64, bytes: u64, limit: u64) -> Option<IUnknown> {
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            used.checked_add(bytes).filter(|&total| total <= limit)
+        })
+        .ok()?;
+    Some(Tag::counted(counter, bytes))
+}
+
 impl Tag {
+    fn counted(counter: &'static AtomicU64, bytes: u64) -> IUnknown {
+        let tag = Box::into_raw(Box::new(Self { methods: &METHODS, refs: AtomicU32::new(1), counter, bytes }));
+        // SAFETY: the first field is the IUnknown vtable and the returned
+        // interface adopts the initial reference.
+        unsafe { IUnknown::from_raw(tag.cast()) }
+    }
     unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
         if out.is_null() {
             return windows::Win32::Foundation::E_POINTER;
@@ -294,9 +308,9 @@ impl Tag {
         // SAFETY: a live `Tag`.
         let left = unsafe { &*this.cast::<Tag>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
-            // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
+            // SAFETY: the last reference: made by `Box::into_raw` in `Tag::counted`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
-            sub(tag.pool as usize, tag.place as usize, tag.bytes);
+            tag.counter.fetch_sub(tag.bytes, Ordering::Relaxed);
         }
         left
     }

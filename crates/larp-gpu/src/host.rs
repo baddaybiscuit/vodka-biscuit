@@ -14383,6 +14383,16 @@ impl Batch {
 #[track_caller]
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
     let _zone = larp_tracy::zone_fine!("copy of title memory");
+    let dst = if title_dst {
+        crate::pieces::rebar::system_of(dst as u64).map_or(dst, |a| a as *mut u8)
+    } else {
+        dst
+    };
+    let src = if title_dst {
+        crate::pieces::rebar::system_of(src as u64).map_or(src, |a| a as *const u8)
+    } else {
+        src
+    };
     // A title copy to or from a piece's address (`crate::pieces`) is made
     // on the card (`crate::list` `copy_owned`); here it is refused.
     if title_dst && (crate::pieces::holds(dst as u64, len as u64) || crate::pieces::holds(src as u64, len as u64)) {
@@ -16581,6 +16591,18 @@ impl Host {
         size: u64,
         uav: bool,
     ) -> Option<(ID3D12Resource, *mut u8)> {
+        self.card_mapped_buffer_budgeted(pool, size, uav, None)
+    }
+
+    /// [`Host::card_mapped_buffer_as`] with an optional backing-byte cap
+    /// reserved through `crate::pieces::rebar::reserve_backing`.
+    pub(crate) fn card_mapped_buffer_budgeted(
+        &self,
+        pool: Pool,
+        size: u64,
+        uav: bool,
+        limit: Option<u64>,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
         if !self.card_mapped_supported() {
             return None;
         }
@@ -16596,6 +16618,16 @@ impl Host {
             Flags: if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
             ..Default::default()
         };
+        let budget = if let Some(limit) = limit {
+            // SAFETY: query for the exact descriptor used below on this device.
+            let bytes = unsafe { self.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes };
+            if bytes == u64::MAX || bytes < size {
+                return None;
+            }
+            Some(crate::pieces::rebar::reserve_backing(bytes, limit)?)
+        } else {
+            None
+        };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
@@ -16604,7 +16636,13 @@ impl Host {
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    b.Map(0, None, Some(&mut data))
+                    b.Map(0, None, Some(&mut data))?;
+                    if let Some(tag) = &budget {
+                        const BUDGET_KEY: windows::core::GUID =
+                            windows::core::GUID::from_u128(0x643e_9917_11ae_4879_b901_1bc2_83d7_e2ed);
+                        b.SetPrivateDataInterface(&BUDGET_KEY, tag)?;
+                    }
+                    Ok(())
                 })
         };
         match made {

@@ -191,6 +191,25 @@ pub fn creating(bind: u16, mem_flags: u16, allocates: bool, initial_data: bool) 
     OBJECT.with(|o| o.borrow_mut().take());
 }
 
+/// `VODKA_DIRECT_ALLOC` (`crate::pieces::rebar`): the class of the creation
+/// under way on this thread, asked before it allocates, as a bit of
+/// `VODKA_DIRECT_ALLOC_CLASSES` (`UPLOADED`, `REC64`, `TAKEN`); `None` where
+/// its memory is to come from the title's allocator as before: no creation,
+/// memory the caller gives, another heap than the write-combined one, a
+/// texture, the readback mark (the CPU reads it), or a GPU-write bind on a
+/// ring member of a ring whose members are not taken.
+pub(crate) fn rebar_class() -> Option<u32> {
+    use crate::pieces::rebar::{REC64, TAKEN, UPLOADED};
+    let c = CREATING.with(Cell::get)?;
+    if !c.allocates || c.mem_flags & 3 > 1 || c.mem_flags & 0x1F80 == 0x980 || (c.mem_flags >> 3) & 2 != 0 {
+        return None;
+    }
+    if take_bind(class_bind(&c)) {
+        return (!c.ring || c.taken_ring).then_some(TAKEN);
+    }
+    Some(if c.object_ring { REC64 } else { UPLOADED })
+}
+
 /// Why a candidate of the creation under way is not taken (diagnostics).
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -652,6 +671,11 @@ pub fn locked(lock: Lock) {
     if lock.ptr == 0 || lock.size == 0 {
         return;
     }
+    // Direct-alloc ReBAR memory (`crate::pieces::rebar`): the card's, nothing to track.
+    if crate::pieces::rebar::is_system(lock.ptr) {
+        crate::pieces::rebar::locked(lock.mode == 1);
+        return;
+    }
     // A readback object: a read lock finds the newest copy landed, counted
     // by what that is (`crate::copyback::readbacks`).
     if let Some(rb) = lock.resource.and_then(|r| crate::copyback::readbacks::at(r.memory)) {
@@ -748,7 +772,7 @@ const NOT_FINALS: usize = 5;
 /// locked part of the buffer becomes final with a new generation if
 /// nothing says otherwise ([`NotFinal`]).
 pub fn unlocking(lock: Lock) {
-    if lock.ptr == 0 || lock.size == 0 {
+    if lock.ptr == 0 || lock.size == 0 || crate::pieces::rebar::is_system(lock.ptr) {
         return;
     }
     // A readback object: a CPU write found at the close goes up whole.
