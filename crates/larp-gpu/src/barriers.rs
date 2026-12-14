@@ -1220,6 +1220,19 @@ pub(crate) enum Wait {
     Dump,
 }
 
+/// Opt-in (`VODKA_NARROW_COPY_BARRIERS=1`, default off): narrow `Wait::CopyAfter`
+/// to `ACCESS_COPY_DEST -> ACCESS_COMMON` (dropping read-only `ACCESS_COPY_SOURCE`)
+/// and elide redundant back-to-back `Wait::CopyBefore` immediately following
+/// `Wait::CopyAfter` when no intervening GPU work occurred.
+pub(crate) fn narrow_copy_barriers() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("VODKA_NARROW_COPY_BARRIERS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+    })
+}
+
 impl Wait {
     /// The global barrier it is: from the accesses that may have written
     /// what follows reads, to the access that follows.
@@ -1234,11 +1247,16 @@ impl Wait {
     /// A global barrier whose access before is any (COMMON) has any after:
     /// D3D12 refuses another (the list does not close; vkd3d-proton takes
     /// it), so such a wait names what follows by its sync.
-    fn global(self) -> Global {
+    fn global_with(self, narrow: bool) -> Global {
         match self {
             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
-            Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
+            Wait::CopyAfter if narrow => {
+                Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_DEST, ACCESS_COMMON] }
+            }
+            Wait::CopyAfter => {
+                Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] }
+            }
             #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
         }
@@ -1300,9 +1318,14 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
+    let narrow = narrow_copy_barriers();
+    if narrow && wait == Wait::CopyBefore && list.consume_copy_after_ready() {
+        return;
+    }
+    let global = wait.global_with(narrow);
     #[cfg(feature = "diagnostics")]
     {
-        let line = || format!("wait (ours, {}): global {}", wait.name(), wait.global().text());
+        let line = || format!("wait (ours, {}): global {}", wait.name(), global.text());
         if wait == Wait::Dump {
             // (Not the dump's draw's number for what follows.)
             crate::capture::keep_last_op(|| list.note_op(line));
@@ -1315,7 +1338,10 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     crate::passes::by(wait.site());
     list.note_gpu_barrier_work();
     list.bump_indirect_epoch();
-    record(&list.list7, &[wait.global()], &[]);
+    record(&list.list7, &[global], &[]);
+    if narrow && wait == Wait::CopyAfter {
+        list.mark_copy_after_ready();
+    }
 }
 
 /// Sanitizes an enhanced-barrier `D3D12_BARRIER_SYNC` mask for a
@@ -2512,5 +2538,49 @@ mod copy_source_layout_tests {
         assert_eq!(d.sync, [SYNC_COMPUTE_SHADING, SYNC_COPY]);
         assert_eq!(d.access, [ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST]);
         assert_eq!(d.layout, [27, LAYOUT_COPY_DEST]);
+    }
+}
+
+#[cfg(test)]
+mod copy_barrier_tests {
+    use super::*;
+
+    #[test]
+    fn default_copy_barriers_preserved() {
+        assert!(!narrow_copy_barriers());
+        assert_eq!(
+            Wait::CopyBefore.global_with(false),
+            Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] }
+        );
+        assert_eq!(
+            Wait::CopyBetween.global_with(false),
+            Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] }
+        );
+        assert_eq!(
+            Wait::CopyAfter.global_with(false),
+            Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] }
+        );
+    }
+
+    #[test]
+    fn narrow_copy_barriers_are_d3d12_valid() {
+        let before = Wait::CopyBefore.global_with(true);
+        let between = Wait::CopyBetween.global_with(true);
+        let after = Wait::CopyAfter.global_with(true);
+
+        assert_eq!(before, Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] });
+        assert_eq!(between, Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] });
+        assert_eq!(after, Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_DEST, ACCESS_COMMON] });
+
+        assert!(before.global_takes(), "CopyBefore must satisfy D3D12 Enhanced Barriers global_takes");
+        assert!(between.global_takes(), "CopyBetween must satisfy D3D12 Enhanced Barriers global_takes");
+        assert!(after.global_takes(), "CopyAfter must satisfy D3D12 Enhanced Barriers global_takes");
+
+        // Verify D3D12EnhancedBarriers rule: ACCESS_COMMON before cannot pair with non-COMMON after.
+        let invalid = Global {
+            sync: [SYNC_ALL, SYNC_COPY],
+            access: [ACCESS_COMMON, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST],
+        };
+        assert!(!invalid.global_takes(), "D3D12 rejects ACCESS_COMMON -> non-COMMON in a global barrier");
     }
 }
