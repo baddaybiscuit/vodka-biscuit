@@ -464,7 +464,10 @@ unsafe fn lock_resource(lock: usize) -> bool {
         // Format 44 with memory: its memory and the subresource's offset.
         if kind == 0x1600 && get::<u64>(r + 0x18) != 0 {
             let memory = a.b_to_a(get::<u64>(r + 0x18));
-            put::<u64>(lock, memory.wrapping_add(u64::from(get::<u32>(lock + 0x38))));
+            let raw = memory.wrapping_add(u64::from(get::<u32>(lock + 0x38)));
+            let ptr = larp_hle::pieces::rebar::lock_uav_default(raw, bytes as usize, get::<u8>(lock + 0x3C) == 1)
+                .map_or(raw, |staged| staged as u64);
+            put::<u64>(lock, ptr);
             put::<u64>(lock + 8, 0);
             put::<u32>(lock + 0x18, bytes);
             put::<u64>(lock + 0x10, 0);
@@ -473,7 +476,10 @@ unsafe fn lock_resource(lock: usize) -> bool {
         let resource = get::<usize>(r + 0x20);
         // No resource object: its memory, where the CPU has the bytes.
         if resource == 0 {
-            put::<u64>(lock, get::<u64>(r + 0x18).wrapping_add(added));
+            let raw = get::<u64>(r + 0x18).wrapping_add(added);
+            let ptr = larp_hle::pieces::rebar::lock_uav_default(raw, bytes as usize, get::<u8>(lock + 0x3C) == 1)
+                .map_or(raw, |staged| staged as u64);
+            put::<u64>(lock, ptr);
             put::<u64>(lock + 8, 0);
             put::<u32>(lock + 0x18, bytes);
             put::<u64>(lock + 0x10, 0);
@@ -491,7 +497,10 @@ unsafe fn lock_resource(lock: usize) -> bool {
         put::<u64>(lock + 8, 0);
         put::<u32>(lock + 0x18, bytes);
         put::<usize>(lock + 0x10, resource);
-        put::<u64>(lock, get::<u64>(lock).wrapping_add(added));
+        let raw = get::<u64>(lock).wrapping_add(added);
+        let ptr = larp_hle::pieces::rebar::lock_uav_default(raw, bytes as usize, get::<u8>(lock + 0x3C) == 1)
+            .map_or(raw, |staged| staged as u64);
+        put::<u64>(lock, ptr);
         true
     }
 }

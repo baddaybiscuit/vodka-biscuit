@@ -215,6 +215,30 @@ fn kind_of(vtable: usize) -> Kind {
     }
 }
 
+/// Backing kind of a [`Piece`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PieceKind {
+    /// Streamed geometry piece (`pieces::make`), backed by `DEFAULT` VRAM and a
+    /// CPU system copy in the streaming arena.
+    Streamed,
+    /// Direct-alloc ReBAR piece (`rebar`), backed by `GPU_UPLOAD` with a CPU mapping.
+    Rebar,
+    /// Direct-alloc GPU-only UAV piece (`VODKA_DIRECT_ALLOC_UAV=1`), backed by
+    /// `DEFAULT` VRAM (`ALLOW_UNORDERED_ACCESS`) with no CPU mapping.
+    UavDefault,
+}
+
+/// Backing kind of a [`Buffer`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BufferKind {
+    /// Streamed geometry buffer (`pieces::make`), in slots `0..rebar::first_slot()`.
+    Streamed,
+    /// Direct-alloc ReBAR buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`), with its CPU mapping.
+    Rebar(usize),
+    /// Direct-alloc GPU-only UAV buffer (`D3D12_HEAP_TYPE_DEFAULT` + `ALLOW_UNORDERED_ACCESS`).
+    UavDefault,
+}
+
 struct Piece {
     /// Which making this is (a copy queued for an older one is dropped).
     id: u64,
@@ -223,7 +247,8 @@ struct Piece {
     offset: u64,
     len: u64,
     /// The system copy: the buffer object's memory, and the bytes it uses
-    /// (count x stride).
+    /// (count x stride). For `PieceKind::UavDefault`, this is the piece's own
+    /// reserved VA (unmapped).
     system: usize,
     used: usize,
     object: usize,
@@ -236,8 +261,8 @@ struct Piece {
     /// The chunks of its buffer it lies on, where the buffer is a reserved
     /// one: they keep their memory while this is held.
     span: Option<crate::sparse::Span>,
-    /// A direct-alloc ReBAR piece ([`rebar`]): its system copy is its buffer's mapping.
-    rebar: bool,
+    /// Backing kind of this piece (`Streamed`, `Rebar`, or `UavDefault`).
+    direct: PieceKind,
     /// A bind was answered from it (diagnostics).
     #[cfg(feature = "diagnostics")]
     bound: bool,
@@ -246,6 +271,18 @@ struct Piece {
 impl Piece {
     fn meets(&self, a: usize, b: usize) -> bool {
         self.system < b && a < self.system + self.used.max(1)
+    }
+
+    fn is_direct(&self) -> bool {
+        self.direct != PieceKind::Streamed
+    }
+
+    fn is_rebar(&self) -> bool {
+        self.direct == PieceKind::Rebar
+    }
+
+    fn is_uav_default(&self) -> bool {
+        self.direct == PieceKind::UavDefault
     }
 }
 
@@ -259,8 +296,8 @@ struct Buffer {
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
-    /// A direct-alloc ReBAR buffer's CPU mapping (`rebar`), None for streamed buffers.
-    rebar: Option<usize>,
+    /// Backing kind (`Streamed`, `Rebar(cpu_map)`, or `UavDefault`).
+    kind: BufferKind,
 }
 
 /// What waits for the submissions started at a release to finish.
@@ -446,7 +483,7 @@ impl State {
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
-        self.buffers.insert(slot, Buffer { resource, slots, free, sparse, rebar: None });
+        self.buffers.insert(slot, Buffer { resource, slots, free, sparse, kind: BufferKind::Streamed });
         if large {
             self.large_made += 1;
             add(LARGE_MADE, 1);
@@ -469,7 +506,7 @@ impl State {
         let n = (len / UNIT) as u32;
         let mut found = None;
         for (&slot, b) in &mut self.buffers {
-            if b.rebar.is_some() {
+            if b.kind != BufferKind::Streamed {
                 continue;
             }
             let Some(free) = b.free.as_mut() else { continue };
@@ -511,11 +548,13 @@ impl State {
     fn release(&mut self, address: u64) {
         let Some(p) = self.pieces.remove(&address) else { return };
         crate::descriptor::stage::left(address, address + p.len.max(1));
-        for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
-            if let Some(there) = self.by_system.get_mut(&part) {
-                there.retain(|&a| a != address);
-                if there.is_empty() {
-                    self.by_system.remove(&part);
+        if !p.is_uav_default() {
+            for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
+                if let Some(there) = self.by_system.get_mut(&part) {
+                    there.retain(|&a| a != address);
+                    if there.is_empty() {
+                        self.by_system.remove(&part);
+                    }
                 }
             }
         }
@@ -667,8 +706,8 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         if let Some(s) = state().as_mut()
             && let Some(old) = s.by_object.get(&object).copied()
         {
-            // A direct-alloc ReBAR piece is released by its memory's free alone.
-            if s.pieces.get(&old).is_some_and(|p| p.rebar) {
+            // A direct-alloc piece (ReBAR or DEFAULT UAV) is released by its memory's free alone.
+            if s.pieces.get(&old).is_some_and(Piece::is_direct) {
                 s.by_object.remove(&object);
             } else {
                 s.release(old);
@@ -689,7 +728,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         // The same object made again with no end between: its piece is
         // not the title's any more.
         if let Some(&old) = s.by_object.get(&object) {
-            if s.pieces.get(&old).is_some_and(|p| p.rebar) {
+            if s.pieces.get(&old).is_some_and(Piece::is_direct) {
                 s.by_object.remove(&object);
             } else {
                 s.release(old);
@@ -735,7 +774,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 kind,
                 written: false,
                 span,
-                rebar: false,
+                direct: PieceKind::Streamed,
                 #[cfg(feature = "diagnostics")]
                 bound: false,
             },
@@ -776,8 +815,8 @@ pub fn ended(object: usize, system: usize) {
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
     match s.by_object.get(&object).copied() {
-        // A direct-alloc ReBAR piece is released by its memory's free ([`rebar::freed`]).
-        Some(address) if s.pieces.get(&address).is_some_and(|p| p.rebar) => {
+        // A direct-alloc piece (ReBAR or DEFAULT UAV) is released by its memory's free ([`rebar::freed`]).
+        Some(address) if s.pieces.get(&address).is_some_and(Piece::is_direct) => {
             s.by_object.remove(&object);
         }
         Some(address) => {
@@ -988,28 +1027,32 @@ const READERS: [&str; 6] = ["fills", "constant views", "rectangles", "vertex hea
 /// Where the layer reads `[at, at + len)` (an address it was given): a
 /// piece's system copy for a piece's address (counted by reader, and apart
 /// where a program was declared to write the piece: its bytes on the card
-/// are not the system copy's), else `at`.
-pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
+/// are not the system copy's), `None` for a `DEFAULT` UAV piece (which has
+/// no CPU mapping), else `Some(at)`.
+pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> Option<u64> {
     if !holds(at, len) {
-        return at;
+        return Some(at);
     }
     let g = state();
     let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
         add(READ_NO_PIECE, 1);
-        return at;
+        return Some(at);
     };
+    if p.is_uav_default() {
+        return None;
+    }
     add(READS + reader as usize, 1);
-    if p.rebar {
+    if p.is_rebar() {
         rebar::read(reader, len);
     } else if p.written {
         add(READS_WRITTEN + reader as usize, 1);
     }
-    p.system as u64 + (at - a)
+    Some(p.system as u64 + (at - a))
 }
 
 /// [`readable`] for a piece no program was declared to write: None for
-/// the address of one that was, or one backed by ReBAR. Keep its GPU
-/// constant view instead of reading a mapping without a completion guarantee.
+/// the address of one that was, or one backed by direct-alloc (ReBAR or DEFAULT UAV).
+/// Keep its GPU constant view instead of reading a mapping without a completion guarantee.
 pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u64> {
     if !holds(at, len) {
         return Some(at);
@@ -1019,7 +1062,7 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
         add(READ_NO_PIECE, 1);
         return Some(at);
     };
-    if p.rebar || p.written {
+    if p.is_direct() || p.written {
         return None;
     }
     add(READS + reader as usize, 1);
@@ -1039,7 +1082,7 @@ pub(crate) fn gpu_written(address: u64, len: u64) {
     };
     let Some(p) = s.pieces.get_mut(&a) else { return };
     p.written = true;
-    if p.rebar {
+    if p.is_rebar() {
         rebar::gpu_written();
     }
     #[cfg(feature = "diagnostics")]
@@ -1545,5 +1588,72 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_piece(system: usize, len: u64, direct: PieceKind) -> Piece {
+        Piece {
+            id: 1,
+            slot: 0,
+            offset: 0,
+            len,
+            system,
+            used: len as usize,
+            object: 0,
+            bind: 0,
+            kind: Kind::Other,
+            written: false,
+            span: None,
+            direct,
+            #[cfg(feature = "diagnostics")]
+            bound: false,
+        }
+    }
+
+    #[test]
+    fn readable_returns_none_for_uav_default_and_maps_other_kinds() {
+        let base = 0x7000_0000_0000u64;
+        let size = 0x0010_0000u64;
+        let prev_base = RANGE[0].swap(base, Relaxed);
+        let prev_size = RANGE[1].swap(size, Relaxed);
+
+        let uav_addr = base + 0x1000;
+        let rebar_addr = base + 0x2000;
+        let streamed_addr = base + 0x3000;
+        let rebar_sys = 0x0000_1234_0000usize;
+        let streamed_sys = 0x0000_5678_0000usize;
+
+        {
+            let mut g = state();
+            let s = g.get_or_insert_with(State::default);
+            s.pieces.insert(uav_addr, make_piece(uav_addr as usize, 0x1000, PieceKind::UavDefault));
+            s.pieces.insert(rebar_addr, make_piece(rebar_sys, 0x1000, PieceKind::Rebar));
+            s.pieces.insert(streamed_addr, make_piece(streamed_sys, 0x1000, PieceKind::Streamed));
+        }
+
+        // UavDefault has no CPU mapping: readable must return None.
+        assert_eq!(readable(uav_addr, 64, Reader::Map), None);
+        assert_eq!(readable(uav_addr + 0x80, 64, Reader::Fill), None);
+        // Rebar and Streamed pieces resolve to their CPU-mapped system address + offset.
+        assert_eq!(readable(rebar_addr + 0x40, 64, Reader::Map), Some(rebar_sys as u64 + 0x40));
+        assert_eq!(readable(streamed_addr + 0x20, 64, Reader::Map), Some(streamed_sys as u64 + 0x20));
+        // Addresses outside the pieces range pass through unchanged.
+        assert_eq!(readable(0x1000, 64, Reader::Map), Some(0x1000));
+
+        // Clean up global state.
+        {
+            let mut g = state();
+            if let Some(s) = g.as_mut() {
+                s.pieces.remove(&uav_addr);
+                s.pieces.remove(&rebar_addr);
+                s.pieces.remove(&streamed_addr);
+            }
+        }
+        RANGE[0].store(prev_base, Relaxed);
+        RANGE[1].store(prev_size, Relaxed);
     }
 }

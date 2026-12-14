@@ -8469,7 +8469,10 @@ impl State {
             // A piece's address is not memory: its system copy is read
             // (`crate::pieces`).
             let address = from;
-            let from = crate::pieces::readable(from, rects * 3 * stride, crate::pieces::Reader::Rects);
+            let Some(from) = crate::pieces::readable(from, rects * 3 * stride, crate::pieces::Reader::Rects) else {
+                once!(slot, "rectangles: vertices at a DEFAULT UAV piece with no CPU mapping, not drawn");
+                return false;
+            };
             // No live piece behind a piece's address: nothing to read.
             if crate::pieces::holds(from, 1) {
                 once!(slot, "rectangles: vertices at a piece's address with no piece, not drawn");

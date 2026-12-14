@@ -62,7 +62,9 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
 pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
-    let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
+    let Some(ib) = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices) else {
+        return 0;
+    };
     let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
         return 0;
     };

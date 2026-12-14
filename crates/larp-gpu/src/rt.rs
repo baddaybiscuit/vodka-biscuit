@@ -3381,7 +3381,8 @@ fn geometry(
             // read (`crate::pieces`), and a header outside the vertex
             // buffer's piece is counted.
             crate::pieces::header(header, vb);
-            read::<[u32; 8]>(crate::pieces::readable(header, HEADER, crate::pieces::Reader::Header)).ok_or(Refusal::Header)?;
+            let header_cpu = crate::pieces::readable(header, HEADER, crate::pieces::Reader::Header).ok_or(Refusal::Header)?;
+            read::<[u32; 8]>(header_cpu).ok_or(Refusal::Header)?;
             copy_of(header, HEADER + len)? + HEADER
         } else {
             copy_of(vb, len)?
