@@ -1485,6 +1485,10 @@ struct Built {
     at: Vec<u16>,
     /// The list: a word per slot, at least one.
     words: Vec<u32>,
+    /// When `VODKA_INLINE_SHIFTS=1`, the packed words last uploaded to GPU
+    /// memory by [`State::put`], so shift-only changes on the same heap slot
+    /// still trigger a re-upload.
+    packed_words: Vec<u32>,
     /// The slots whose word names bytes of the fed heap by their place
     /// ([`bytes_word`]): a stage whose program takes one as a slot alone
     /// reads a view of them at it, in a list of its own
@@ -1665,6 +1669,7 @@ impl Built {
             + vec_retained_bytes(&self.owing)
             + vec_retained_bytes(&self.at)
             + vec_retained_bytes(&self.words)
+            + vec_retained_bytes(&self.packed_words)
             + vec_retained_bytes(&self.bytes)
             + vec_retained_bytes(&self.records)
             + vec_retained_bytes(&self.before)
@@ -1682,6 +1687,7 @@ impl Built {
         reuse_built_vec(&mut self.owing);
         reuse_built_vec(&mut self.at);
         reuse_built_vec(&mut self.words);
+        reuse_built_vec(&mut self.packed_words);
         reuse_built_vec(&mut self.bytes);
         reuse_built_vec(&mut self.records);
         reuse_built_vec(&mut self.before);
@@ -6798,6 +6804,7 @@ impl State {
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
+        let inline_shifts = larp_shader::emit::inline_shifts();
         let mut last_own_cache_key: Option<(usize, u64, usize)> = None;
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
@@ -6887,6 +6894,7 @@ impl State {
             let check_constants = false;
             if let Some(built) = self.built_mut_opt(compute, at)
                 && !check_constants
+                && !(inline_shifts && t.replaced)
                 && built.made
                 && built.part == part
                 && built.list == list_id
@@ -7006,14 +7014,15 @@ impl State {
                     Some((k, entry_kind(*built.entries.get(entry)?), entry))
                 }));
             }
-            let inline_shifts = larp_shader::emit::inline_shifts();
-            // Replacement shaders (`every_slot`) read `SLOT_TABLES` words as
-            // raw view-heap slots without masking bits 29..30, so if `built`
-            // was uploaded with inline shifts packed, give `every_slot` stages
-            // an unpacked copy when any entry has a non-zero raw shift.
+            // Replacement shaders (`shaders/replace/*.dxil`, `t.replaced`) read
+            // `SLOT_TABLES` words as raw view-heap slots without masking bits
+            // 29..30, so if `built` was uploaded with inline shifts packed,
+            // give replaced stages an unpacked copy when any entry has a
+            // non-zero raw shift. Translated shaders (even with `every_slot`)
+            // mask bits 29..30 and consume the packed shifts directly.
             let needs_unpacked_shifts = stood.is_some()
                 && inline_shifts
-                && table_plan.every_slot
+                && t.replaced
                 && built.words.iter().any(|&w| {
                     w & larp_shader::emit::BYTES_IN_HEAP == 0 && {
                         let s = host.shift_of(w);
@@ -7081,7 +7090,7 @@ impl State {
                     }
                     Some(())
                 })?;
-                if inline_shifts && !table_plan.every_slot {
+                if inline_shifts && !t.replaced {
                     for w in &mut words[start..] {
                         *w = pack_table_word(host, *w);
                     }
@@ -7132,7 +7141,7 @@ impl State {
             starts.push(Placed { slot: 0, source: Source::Own(0), len: 1, chunk: 0, offset: 0 });
         }
         // The stage's own lists, together (already packed per-table above when
-        // `inline_shifts && !table_plan.every_slot`).
+        // `inline_shifts && !t.replaced`).
         if !words.is_empty() {
             let (chunk, offset) = self.put_words(list, heap_key, host, words, false)?;
             for p in starts.iter_mut() {
@@ -7171,14 +7180,28 @@ impl State {
                 let mut at = 0;
                 for p in starts.iter_mut().filter(|p| p.chunk != target) {
                     {
-                        let from: &[u32] = match p.source {
-                            Source::Table(table) => &self.built_ref(compute, table).words,
-                            Source::Own(start) => &words[start..start + p.len],
-                        };
-                        // SAFETY: room for `away` words at `to`, of the list's
-                        // scratch memory, which nothing else writes; `at` and
-                        // the list's length are within it.
-                        unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to.add(at), p.len) };
+                        match p.source {
+                            Source::Table(table) => {
+                                let from = &self.built_ref(compute, table).words;
+                                // SAFETY: room for `away` words at `to`, of the list's
+                                // scratch memory, which nothing else writes; `at` and
+                                // the list's length are within it.
+                                if inline_shifts {
+                                    for (i, &w) in from.iter().take(p.len).enumerate() {
+                                        unsafe { to.add(at + i).write(pack_table_word(host, w)) };
+                                    }
+                                } else {
+                                    unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to.add(at), p.len) };
+                                }
+                            }
+                            Source::Own(start) => {
+                                let from = &words[start..start + p.len];
+                                // SAFETY: room for `away` words at `to`, of the list's
+                                // scratch memory, which nothing else writes; `at` and
+                                // the list's length are within it.
+                                unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to.add(at), p.len) };
+                            }
+                        }
                     }
                     (p.chunk, p.offset) = (chunk, offset + at as u64 * 4);
                     if let Source::Table(table) = p.source {
@@ -7400,8 +7423,12 @@ impl State {
                 built.note_owed(k, entry.owed, entry.lasts, &mut lasts_mask);
             }
             built.lasts_mask = lasts_mask;
-            if changed {
+            let inline_shifts = larp_shader::emit::inline_shifts();
+            if changed || (inline_shifts && built.packed_differs(host)) {
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
+                if inline_shifts {
+                    built.record_packed(host);
+                }
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
@@ -7458,8 +7485,12 @@ impl State {
                 }
             }
             built.lasts_mask = lasts_mask;
-            if changed {
+            let inline_shifts = larp_shader::emit::inline_shifts();
+            if changed || (inline_shifts && built.packed_differs(host)) {
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
+                if inline_shifts {
+                    built.record_packed(host);
+                }
             }
             built.counts = now;
             return Some(());
@@ -7542,9 +7573,13 @@ impl State {
             }
             built.found.clear();
         }
-        if changed {
+        let inline_shifts = larp_shader::emit::inline_shifts();
+        if changed || (inline_shifts && built.packed_differs(host)) {
             // Earlier recorded draws must keep the old list of words.
             (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
+            if inline_shifts {
+                built.record_packed(host);
+            }
         }
         if !stands {
             // (A list just built: not a bind of a standing list.)
@@ -9184,6 +9219,39 @@ fn walked(entry: u32, found: &Entry) -> u32 {
 }
 
 impl Built {
+    fn packed_differs_with(&self, mut shift_of: impl FnMut(u32) -> u32) -> bool {
+        if self.packed_words.len() != self.words.len() {
+            return true;
+        }
+        self.words.iter().zip(self.packed_words.iter()).any(|(&w, &prev)| {
+            let packed = if w & larp_shader::emit::BYTES_IN_HEAP != 0 {
+                w
+            } else {
+                larp_shader::emit::pack_inline_shift(w, shift_of(w))
+            };
+            packed != prev
+        })
+    }
+
+    fn record_packed_with(&mut self, mut shift_of: impl FnMut(u32) -> u32) {
+        self.packed_words.clear();
+        self.packed_words.extend(self.words.iter().map(|&w| {
+            if w & larp_shader::emit::BYTES_IN_HEAP != 0 {
+                w
+            } else {
+                larp_shader::emit::pack_inline_shift(w, shift_of(w))
+            }
+        }));
+    }
+
+    fn packed_differs(&self, host: &crate::descriptor::host::HostHeap) -> bool {
+        self.packed_differs_with(|w| host.shift_of(w))
+    }
+
+    fn record_packed(&mut self, host: &crate::descriptor::host::HostHeap) {
+        self.record_packed_with(|w| host.shift_of(w));
+    }
+
     #[inline]
     fn ready_for(&self, reads: Reads<'_>) -> bool {
         self.owed == 0
@@ -11146,5 +11214,37 @@ mod lasts_tests {
         built.lasts_mask = mask;
         assert_matches_owe(&built);
         assert!(built.owes(5));
+    }
+
+    #[test]
+    fn built_packed_differs_detects_shift_change_on_same_slot() {
+        let mut built = Built {
+            words: vec![7, larp_shader::emit::BYTES_IN_HEAP | 12, 42],
+            ..Default::default()
+        };
+        let mut shifts = [4u32, 0, 8];
+        let lookup = |shifts: &[u32; 3], w: u32| match w {
+            7 => shifts[0],
+            42 => shifts[2],
+            _ => 0,
+        };
+        // Before first record_packed, packed_words is empty so packed_differs is true.
+        assert!(built.packed_differs_with(|w| lookup(&shifts, w)));
+        built.record_packed_with(|w| lookup(&shifts, w));
+        assert!(!built.packed_differs_with(|w| lookup(&shifts, w)));
+        assert_eq!(built.packed_words[0], larp_shader::emit::pack_inline_shift(7, 4));
+        assert_eq!(built.packed_words[1], larp_shader::emit::BYTES_IN_HEAP | 12);
+        assert_eq!(built.packed_words[2], larp_shader::emit::pack_inline_shift(42, 8));
+
+        // Same heap slot word (42), but its shift changed from 8 to 12 -> must re-upload!
+        shifts[2] = 12;
+        assert!(built.packed_differs_with(|w| lookup(&shifts, w)));
+        built.record_packed_with(|w| lookup(&shifts, w));
+        assert!(!built.packed_differs_with(|w| lookup(&shifts, w)));
+        assert_eq!(built.packed_words[2], larp_shader::emit::pack_inline_shift(42, 12));
+
+        // After reuse(), packed_words is cleared.
+        built.reuse();
+        assert!(built.packed_words.is_empty());
     }
 }

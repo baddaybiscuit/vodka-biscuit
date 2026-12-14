@@ -10847,6 +10847,12 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let slot = self.heap_index(*load, *first, false)?;
+        let slot = if super::inline_shifts() && self.through_tables(src, false) {
+            let mask = self.s.m.i32(super::shader::INLINE_SHIFT_SLOT_MASK);
+            self.s.m.bin(c, Bin::And, slot, mask)
+        } else {
+            slot
+        };
         // Inside the table whatever the index (lanes that do not run
         // compute one too): a root view has no bounds of its own.
         let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
