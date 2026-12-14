@@ -1778,9 +1778,21 @@ static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 
 #[inline]
 pub(crate) fn note_hitch_us(slot: usize, us: u64) {
-    if us > 0 && hitch_threshold_us() != 0 {
+    if us > 0
+        && (hitch_threshold_us() != 0
+            || ((slot == HITCH_PREP || slot == HITCH_GPU_WAIT) && crate::submitahead::is_auto()))
+    {
         HITCH_US[slot].fetch_add(us, Ordering::Relaxed);
     }
+}
+
+/// Returns the current frame's accumulated `(prep_us, gpu_wait_us)` before `Frame::frame` resets `HITCH_US`.
+#[inline]
+pub(crate) fn peek_hitch_prep_gpu_us() -> (u64, u64) {
+    (
+        HITCH_US[HITCH_PREP].load(Ordering::Relaxed),
+        HITCH_US[HITCH_GPU_WAIT].load(Ordering::Relaxed),
+    )
 }
 
 fn hitch_threshold_us() -> u64 {
