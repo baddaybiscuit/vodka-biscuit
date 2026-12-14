@@ -203,13 +203,58 @@ const _: () = assert!(size_of::<Texture>() == size_of::<TextureRecord>());
 /// the barrier holds it), offset 0, and size `u64::MAX` (whole resource, as
 /// D3D12 Enhanced Barriers requires for buffer barriers).
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Buffer {
     sync: [u32; 2],
     access: [u32; 2],
     resource: *mut core::ffi::c_void,
     offset: u64,
     size: u64,
+}
+
+/// Valid `D3D12_BARRIER_ACCESS` bits for a `D3D12_BUFFER_BARRIER` (besides
+/// `ACCESS_COMMON` = 0): VERTEX_BUFFER(0x1), CONSTANT_BUFFER(0x2),
+/// INDEX_BUFFER(0x4), UNORDERED_ACCESS(0x10), SHADER_RESOURCE(0x80),
+/// STREAM_OUTPUT(0x100), INDIRECT_ARGUMENT(0x200), COPY_DEST(0x400),
+/// COPY_SOURCE(0x800), RTAS_READ(0x100000), RTAS_WRITE(0x200000).
+const BUFFER_ACCESS_VALID: u32 =
+    0x1 | 0x2 | 0x4 | 0x10 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x10_0000 | 0x20_0000;
+
+/// Whether a title buffer entry's sync/access pair is valid for a
+/// resource-scoped `D3D12_BUFFER_BARRIER` (no split-barrier halves, no
+/// `ACCESS_NO_ACCESS`, and no texture-only access bits).
+fn buffer_takes(g: Global) -> bool {
+    !has_split(g)
+        && g.access
+            .iter()
+            .all(|&a| a == ACCESS_COMMON || (a != ACCESS_NO_ACCESS && a & !BUFFER_ACCESS_VALID == 0))
+}
+
+/// Parses `VODKA_SCOPED_BUFFER_BARRIERS` (default off).
+fn scoped_buffer_barriers_setting(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON"))
+}
+
+/// Whether `VODKA_SCOPED_BUFFER_BARRIERS=1` is enabled to emit
+/// resource-scoped `D3D12_BARRIER_TYPE_BUFFER` barriers for known host
+/// buffers instead of widening them to `D3D12_BARRIER_TYPE_GLOBAL`.
+fn scoped_buffer_barriers_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| scoped_buffer_barriers_setting(std::env::var("VODKA_SCOPED_BUFFER_BARRIERS").ok().as_deref()))
+}
+
+/// Resolves a title buffer `ID3D12Resource*` to its unique, already-materialized
+/// host `Shadow` without allocating. Returns `None` for null, textures, empty
+/// buffers, unmaterialized buffers, or aliased ranges.
+fn resolve_host_buffer(resource: usize) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+    if resource == 0 {
+        return None;
+    }
+    let (ptr, len) = crate::resource::buffer_bytes(resource as crate::object::This)?;
+    if ptr.is_null() || len == 0 {
+        return None;
+    }
+    crate::shadow::existing_buffer(ptr as u64, len)
 }
 
 /// A texture barrier on a host texture (`D3D12_TEXTURE_BARRIER`'s layout):
@@ -467,7 +512,7 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
         return;
     }
     match list.cast::<ID3D12GraphicsCommandList7>() {
-        Ok(list7) => record(&list7, &[], barriers),
+        Ok(list7) => record(&list7, &[], &[], barriers),
         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
     }
 }
@@ -665,6 +710,11 @@ pub(crate) struct Read {
     widened: u32,
     /// Kept entries given any access ([`Read::host_access`]).
     any_access: u32,
+    /// Resource-scoped buffer barriers emitted when `VODKA_SCOPED_BUFFER_BARRIERS=1`
+    /// resolves a title `GROUP_BUFFER` entry to a unique host `ID3D12Resource`,
+    /// and the `Shadow`s keeping those host resources alive until `record()`.
+    buffers: Vec<Buffer>,
+    buffer_copies: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     /// The call's texture entries as barriers on the host textures, in the
     /// title's order ([`Read::texture`]), and the host textures they
     /// borrow.
@@ -702,11 +752,27 @@ pub(crate) struct Read {
 /// 1..=1024, a call of more than 256 groups, and an entry with a value
 /// outside the title's mappings, become [`FULL`] (counted).
 pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
+    read_with(count, groups, read, scoped_buffer_barriers_enabled(), |resource| {
+        let shadow = resolve_host_buffer(resource)?;
+        let raw = shadow.buffer.as_raw();
+        Some((raw, Some(shadow)))
+    });
+}
+
+fn read_with(
+    count: u32,
+    groups: *const u8,
+    read: &mut Read,
+    scoped_buffers: bool,
+    mut resolve_buffer: impl FnMut(usize) -> Option<(*mut core::ffi::c_void, Option<std::sync::Arc<crate::shadow::Shadow>>)>,
+) {
     read.kept.clear();
     read.dropped = [0; 2];
     read.orders_indirect = false;
     read.widened = 0;
     read.any_access = 0;
+    read.buffers.clear();
+    read.buffer_copies.clear();
     read.textures.clear();
     read.copies.clear();
     read.says.clear();
@@ -744,7 +810,29 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                         let g = Global { sync: r.sync, access: r.access };
                         #[cfg(feature = "diagnostics")]
                         read.entries.push((g, Some(r.resource)));
-                        read.take(g);
+                        if scoped_buffers
+                            && r.resource != 0
+                            && g.known()
+                            && g.sync[0] != SYNC_NONE
+                            && g.sync[1] != SYNC_NONE
+                            && buffer_takes(g)
+                            && let Some((raw, copy)) = resolve_buffer(r.resource)
+                            && !raw.is_null()
+                        {
+                            read.orders_indirect |= g.orders_indirect();
+                            read.buffers.push(Buffer {
+                                sync: g.sync,
+                                access: g.access,
+                                resource: raw,
+                                offset: 0,
+                                size: u64::MAX,
+                            });
+                            if let Some(copy) = copy {
+                                read.buffer_copies.push(copy);
+                            }
+                        } else {
+                            read.take(g);
+                        }
                     }
                 }
                 GROUP_TEXTURE => {
@@ -1029,6 +1117,16 @@ impl Read {
                 g.access[1] |= ACCESS_SHADER_RESOURCE;
             }
             self.widened += u32::from(*g != before);
+        }
+        for b in &mut self.buffers {
+            let before = (b.sync[1], b.access[1]);
+            if b.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
+                b.sync[1] |= SYNC_COMPUTE_SHADING;
+            }
+            if b.access[1] & ACCESS_INDIRECT_ARGUMENT != 0 {
+                b.access[1] |= ACCESS_SHADER_RESOURCE;
+            }
+            self.widened += u32::from((b.sync[1], b.access[1]) != before);
         }
     }
 
@@ -1315,7 +1413,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     crate::passes::by(wait.site());
     list.note_gpu_barrier_work();
     list.bump_indirect_epoch();
-    record(&list.list7, &[wait.global()], &[]);
+    record(&list.list7, &[wait.global()], &[], &[]);
 }
 
 /// Sanitizes an enhanced-barrier `D3D12_BARRIER_SYNC` mask for a
@@ -1428,28 +1526,48 @@ fn sanitize_compute_global(b: &Global) -> Global {
     Global { sync: [sb, sa], access: [ab, aa] }
 }
 
+fn sanitize_compute_buffer(b: &Buffer) -> Buffer {
+    let (sb, ab) = compute_global_side(b.sync[0], b.access[0]);
+    let (sa, aa) = compute_global_side(b.sync[1], b.access[1]);
+    Buffer { sync: [sb, sa], access: [ab, aa], ..*b }
+}
+
 fn sanitize_compute_texture(b: &Texture) -> Texture {
     let (sb, ab, lb) = compute_texture_side(b.sync[0], b.access[0], b.layout[0]);
     let (sa, aa, la) = compute_texture_side(b.sync[1], b.access[1], b.layout[1]);
     Texture { sync: [sb, sa], access: [ab, aa], layout: [lb, la], ..*b }
 }
 
-/// One `Barrier` call of the global barriers `globals` and the texture
-/// barriers `textures` (not both empty), a group of each kind there is.
-fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+/// One `Barrier` call of the global barriers `globals`, buffer barriers
+/// `buffers`, and texture barriers `textures` (not all empty), a group of
+/// each kind there is.
+fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], buffers: &[Buffer], textures: &[Texture]) {
     let on_compute = crate::queues::async_compute()
         && unsafe { list7.GetType() }
             == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
     if on_compute {
         let g: Vec<Global> = globals.iter().map(sanitize_compute_global).collect();
+        let b: Vec<Buffer> = buffers.iter().map(sanitize_compute_buffer).collect();
         let t: Vec<Texture> = textures.iter().map(sanitize_compute_texture).collect();
-        let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
+        let mut groups = [
+            D3D12_BARRIER_GROUP::default(),
+            D3D12_BARRIER_GROUP::default(),
+            D3D12_BARRIER_GROUP::default(),
+        ];
         let mut count = 0;
         if !g.is_empty() {
             groups[count] = D3D12_BARRIER_GROUP {
                 Type: D3D12_BARRIER_TYPE_GLOBAL,
                 NumBarriers: g.len() as u32,
                 Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: g.as_ptr().cast() },
+            };
+            count += 1;
+        }
+        if !b.is_empty() {
+            groups[count] = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: b.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: b.as_ptr().cast() },
             };
             count += 1;
         }
@@ -1461,17 +1579,29 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
             };
             count += 1;
         }
-        // SAFETY: an open compute list; `g` and `t` outlive the call.
+        // SAFETY: an open compute list; `g`, `b`, and `t` outlive the call.
         unsafe { list7.Barrier(&groups[..count]) };
         return;
     }
-    let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
+    let mut groups = [
+        D3D12_BARRIER_GROUP::default(),
+        D3D12_BARRIER_GROUP::default(),
+        D3D12_BARRIER_GROUP::default(),
+    ];
     let mut count = 0;
     if !globals.is_empty() {
         groups[count] = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_GLOBAL,
             NumBarriers: globals.len() as u32,
             Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: globals.as_ptr().cast() },
+        };
+        count += 1;
+    }
+    if !buffers.is_empty() {
+        groups[count] = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: buffers.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: buffers.as_ptr().cast() },
         };
         count += 1;
     }
@@ -1483,9 +1613,10 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
         };
         count += 1;
     }
-    // SAFETY: an open list; `Global` has `D3D12_GLOBAL_BARRIER`'s layout
-    // and `Texture` `D3D12_TEXTURE_BARRIER`'s, the barriers outlive the
-    // call, and the textures they borrow are held by the caller.
+    // SAFETY: an open list; `Global` has `D3D12_GLOBAL_BARRIER`'s layout,
+    // `Buffer` `D3D12_BUFFER_BARRIER`'s, and `Texture`
+    // `D3D12_TEXTURE_BARRIER`'s; the barriers outlive the call, and the
+    // resources they borrow are held by the caller.
     unsafe { list7.Barrier(&groups[..count]) };
 }
 
@@ -1510,7 +1641,7 @@ impl Batch {
     }
 
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList7) {
-        record(list, &self.globals, &self.textures);
+        record(list, &self.globals, &[], &self.textures);
     }
 }
 
@@ -1533,12 +1664,13 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         dedup_globals(&mut read.kept);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
-            let recorded = if read.kept.is_empty() && read.textures.is_empty() {
+            let recorded = if read.kept.is_empty() && read.buffers.is_empty() && read.textures.is_empty() {
                 "nothing recorded".to_owned()
             } else {
                 format!(
-                    "one Barrier call of {} global and {} texture barriers ({} twins given their depth textures, {} depth textures their twins)",
+                    "one Barrier call of {} global, {} buffer and {} texture barriers ({} twins given their depth textures, {} depth textures their twins)",
                     read.kept.len(),
+                    read.buffers.len(),
                     read.textures.len(),
                     read.twins.iter().filter(|t| t.0).count(),
                     read.twins.iter().filter(|t| !t.0).count(),
@@ -1559,16 +1691,16 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
-        if !(read.kept.is_empty() && read.textures.is_empty()) {
+        if !(read.kept.is_empty() && read.buffers.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            if read.twins.is_empty() {
+            if read.twins.is_empty() && read.buffers.is_empty() {
                 list.note_barriers(&read.kept, &read.textures);
             } else {
                 list.note_gpu_barrier_work();
             }
             list.bump_indirect_epoch();
-            record(&list.list7, &read.kept, &read.textures);
+            record(&list.list7, &read.kept, &read.buffers, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1579,6 +1711,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             list.twin_in(&read.copies[*at], twin, *sub);
         }
         // (The list holds the textures from here: `HostList::stated`.)
+        read.buffers.clear();
+        read.buffer_copies.clear();
         read.textures.clear();
         read.copies.clear();
         read.twins.clear();
@@ -1613,14 +1747,14 @@ pub(crate) fn sync_wait(list: &HostList) {
     crate::passes::by(stats::SITE_SYNC);
     list.note_barriers(&[FULL], &[]);
     list.bump_indirect_epoch();
-    record(&list.list7, &[FULL], &[]);
+    record(&list.list7, &[FULL], &[], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }
 
 /// The title's wait for earlier work as [`sync_wait`] records it.
 pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList7) {
-    record(list, &[FULL], &[]);
+    record(list, &[FULL], &[], &[]);
 }
 
 /// What `crate::barriers` keeps of a host list's draws and barrier calls
@@ -2512,5 +2646,166 @@ mod copy_source_layout_tests {
         assert_eq!(d.sync, [SYNC_COMPUTE_SHADING, SYNC_COPY]);
         assert_eq!(d.access, [ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST]);
         assert_eq!(d.layout, [27, LAYOUT_COPY_DEST]);
+    }
+}
+
+#[cfg(test)]
+mod scoped_buffer_barrier_tests {
+    use super::*;
+
+    fn fake_host_ptr(val: usize) -> *mut core::ffi::c_void {
+        val as *mut core::ffi::c_void
+    }
+
+    #[test]
+    fn env_flag_defaults_off_and_accepts_truthy_values() {
+        assert!(!scoped_buffer_barriers_setting(None));
+        assert!(!scoped_buffer_barriers_setting(Some("")));
+        assert!(!scoped_buffer_barriers_setting(Some("0")));
+        assert!(!scoped_buffer_barriers_setting(Some("false")));
+        assert!(scoped_buffer_barriers_setting(Some("1")));
+        assert!(scoped_buffer_barriers_setting(Some(" 1 ")));
+        assert!(scoped_buffer_barriers_setting(Some("true")));
+        assert!(scoped_buffer_barriers_setting(Some("yes")));
+        assert!(scoped_buffer_barriers_setting(Some("on")));
+    }
+
+    #[test]
+    fn default_off_preserves_global_barrier_behavior() {
+        let rec = BufferRecord {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            resource: 0x1234,
+            offset: 0,
+            size: u64::MAX,
+        };
+        let group = Group {
+            kind: GROUP_BUFFER,
+            count: 1,
+            records: std::ptr::from_ref(&rec).cast(),
+        };
+        let mut read = Read::default();
+        read_with(1, std::ptr::from_ref(&group).cast(), &mut read, false, |_| {
+            Some((fake_host_ptr(0xDEAD_BEEF), None))
+        });
+        assert!(read.buffers.is_empty());
+        assert_eq!(
+            read.kept,
+            vec![Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            }]
+        );
+    }
+
+    #[test]
+    fn scoped_emits_buffer_barrier_and_widens_indirect() {
+        let host = fake_host_ptr(0xCAFE_BABE);
+        let rec = BufferRecord {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+            resource: 0x1000,
+            offset: 64,
+            size: 256,
+        };
+        let group = Group {
+            kind: GROUP_BUFFER,
+            count: 1,
+            records: std::ptr::from_ref(&rec).cast(),
+        };
+        let mut read = Read::default();
+        read_with(1, std::ptr::from_ref(&group).cast(), &mut read, true, |res| {
+            (res == 0x1000).then_some((host, None))
+        });
+        assert!(read.kept.is_empty());
+        assert!(read.orders_indirect);
+        assert_eq!(read.buffers.len(), 1);
+        assert_eq!(read.buffers[0].resource, host);
+        assert_eq!(read.buffers[0].offset, 0);
+        assert_eq!(read.buffers[0].size, u64::MAX);
+
+        read.widen();
+        assert_eq!(read.buffers[0].sync, [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING]);
+        assert_eq!(read.buffers[0].access, [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE]);
+    }
+
+    #[test]
+    fn scoped_falls_back_to_global_for_unknown_unscoped_invalid_or_split() {
+        let host = fake_host_ptr(0xBEEF_0000);
+        let records = [
+            // 0: unscoped (resource == 0) -> Global
+            BufferRecord {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                resource: 0,
+                offset: 0,
+                size: u64::MAX,
+            },
+            // 1: unresolved/aliased (resolver returns None) -> Global
+            BufferRecord {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+                resource: 0x2000,
+                offset: 0,
+                size: u64::MAX,
+            },
+            // 2: texture-only access bit (RENDER_TARGET = 0x8) -> Global
+            BufferRecord {
+                sync: [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
+                access: [0x8, ACCESS_SHADER_RESOURCE],
+                resource: 0x1000,
+                offset: 0,
+                size: u64::MAX,
+            },
+            // 3: SYNC_NONE -> dropped (neither buffer nor global)
+            BufferRecord {
+                sync: [SYNC_NONE, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE],
+                resource: 0x1000,
+                offset: 0,
+                size: u64::MAX,
+            },
+            // 4: valid known buffer -> Buffer
+            BufferRecord {
+                sync: [SYNC_COPY, SYNC_ALL_SHADING],
+                access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+                resource: 0x1000,
+                offset: 0,
+                size: u64::MAX,
+            },
+        ];
+        let group = Group {
+            kind: GROUP_BUFFER,
+            count: records.len() as u32,
+            records: records.as_ptr().cast(),
+        };
+        let mut read = Read::default();
+        read_with(1, std::ptr::from_ref(&group).cast(), &mut read, true, |res| {
+            (res == 0x1000).then_some((host, None))
+        });
+
+        assert_eq!(read.buffers.len(), 1);
+        assert_eq!(read.buffers[0].resource, host);
+        assert_eq!(read.buffers[0].sync, [SYNC_COPY, SYNC_ALL_SHADING]);
+        assert_eq!(read.buffers[0].access, [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE]);
+        assert_eq!(read.kept.len(), 3);
+        assert_eq!(read.dropped, [1, 0]);
+    }
+
+    #[test]
+    fn compute_buffer_sanitization_strips_graphics_only_stages() {
+        let host = fake_host_ptr(0x1111_2222);
+        let b = sanitize_compute_buffer(&Buffer {
+            sync: [SYNC_VERTEX_SHADING, SYNC_COMPUTE_SHADING],
+            access: [0x1 | ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+            resource: host,
+            offset: 0,
+            size: u64::MAX,
+        });
+        assert_eq!(b.resource, host);
+        assert_eq!(b.sync, [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING]);
+        assert_eq!(b.access, [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS]);
+        assert_eq!(b.offset, 0);
+        assert_eq!(b.size, u64::MAX);
     }
 }

@@ -4844,6 +4844,38 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
         .map(|(k, e)| (k.0, e.end - k.0))
 }
 
+/// Non-allocating lookup of an already-materialized host buffer uniquely
+/// covering title range `[address, address + len)`. Returns `None` if no
+/// host copy exists yet or if another registered buffer aliases inside the
+/// range (callers such as scoped buffer barriers fall back to a global barrier).
+pub(crate) fn existing_buffer(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    if len == 0 {
+        return None;
+    }
+    let end = address.checked_add(len)?;
+    if crate::pieces::holds(address, len) {
+        let shadow = crate::pieces::answer(address)?;
+        let (start, span_len) = shadow.span();
+        if address >= start && end <= start.saturating_add(span_len) {
+            return Some(shadow);
+        }
+        return None;
+    }
+    if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
+        return Some(Arc::clone(fed));
+    }
+    let map = buffers();
+    let (_, entry, _) = holding_entry(&map, address, end)?;
+    if next_start_above(&map, address) < end {
+        return None;
+    }
+    let shadow = entry.shadow.as_ref()?;
+    if entry.object.is_none() || entry.object.as_ref().is_some_and(|o| o.in_class()) {
+        return Some(shadow.clone());
+    }
+    None
+}
+
 /// The copy of the innermost title buffer holding `[address, address +
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
