@@ -26,9 +26,77 @@
 //! (`State::table_lists`), which drops a draw that reads a table nothing
 //! described: there is no derivation from title memory to fall back on.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
+
+/// Default-off opt-in for layout-decode caching (`tablefill.rs`) and per-list
+/// content-hashed transient table caching (`draw.rs`).
+#[inline]
+pub(crate) fn table_cache_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("VODKA_TABLE_CACHE").ok().as_deref() == Some("1"))
+}
+
+const LAYOUT_CACHE_SIZE: usize = 64;
+const LAYOUT_CACHE_MASK: usize = LAYOUT_CACHE_SIZE - 1;
+
+#[derive(Default)]
+struct LayoutCacheEntry {
+    layout: u64,
+    persistent: bool,
+    slots: u32,
+    entries: Vec<u32>,
+}
+
+struct LayoutCache {
+    slots: Box<[LayoutCacheEntry]>,
+}
+
+impl LayoutCache {
+    fn new() -> Self {
+        let mut slots = Vec::with_capacity(LAYOUT_CACHE_SIZE);
+        slots.resize_with(LAYOUT_CACHE_SIZE, LayoutCacheEntry::default);
+        Self { slots: slots.into_boxed_slice() }
+    }
+
+    #[inline]
+    fn index(layout: u64, persistent: bool) -> usize {
+        let key = layout.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(persistent);
+        ((key >> 58) as usize) & LAYOUT_CACHE_MASK
+    }
+
+    #[inline]
+    fn get(&self, layout: u64, persistent: bool, out: &mut Vec<u32>) -> Option<u32> {
+        let entry = &self.slots[Self::index(layout, persistent)];
+        if entry.layout == layout && entry.persistent == persistent {
+            out.extend_from_slice(&entry.entries);
+            Some(entry.slots)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, layout: u64, persistent: bool, slots: u32, decoded: &[u32]) {
+        let entry = &mut self.slots[Self::index(layout, persistent)];
+        entry.layout = layout;
+        entry.persistent = persistent;
+        entry.slots = slots;
+        entry.entries.clear();
+        entry.entries.extend_from_slice(decoded);
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        for entry in &mut self.slots {
+            entry.layout = 0;
+            entry.persistent = false;
+            entry.slots = 0;
+            entry.entries.clear();
+        }
+    }
+}
 
 #[cfg(feature = "replay")]
 pub mod replay;
@@ -62,6 +130,9 @@ thread_local! {
     /// The thread's last fill no bind has taken: the table's address and
     /// its layout (0: none).
     static NOTE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    /// Thread-local 64-entry direct-mapped cache for immutable layout decodes
+    /// (gated behind `VODKA_TABLE_CACHE=1`).
+    static LAYOUT_CACHE: RefCell<LayoutCache> = RefCell::new(LayoutCache::new());
 }
 
 /// The title has filled the table at `table` (its CPU address, which is the
@@ -126,6 +197,12 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     if layout == 0 {
         return None;
     }
+    #[cfg(not(feature = "replay"))]
+    if table_cache_enabled() {
+        if let Some(slots) = LAYOUT_CACHE.with(|cache| cache.borrow().get(layout, persistent, out)) {
+            return Some(slots);
+        }
+    }
     let byte = |at: u64| -> u8 {
         // SAFETY: a layout the title's fill or table object names, title
         // data that lives as long as the program or the object using it.
@@ -145,11 +222,14 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
         // arrays require no alignment, including for transient layouts.
         unsafe { std::slice::from_raw_parts((layout + 24) as *const [u8; 4], header.len()) }
     };
-    #[cfg(feature = "replay")]
     let start = out.len();
     let slots = decode(header, words, out);
     #[cfg(feature = "replay")]
     replay::record(header, persistent, words, slots, &out[start..]);
+    #[cfg(not(feature = "replay"))]
+    if table_cache_enabled() {
+        LAYOUT_CACHE.with(|cache| cache.borrow_mut().insert(layout, persistent, slots, &out[start..]));
+    }
     Some(slots)
 }
 
@@ -265,6 +345,51 @@ mod layout_tests {
         layout[13] = 2;
         assert_eq!(decode(&layout, &mut decoded), Some(4));
         assert_eq!(decoded, [uav | 3]);
+    }
+
+    #[test]
+    fn table_cache_is_default_off() {
+        assert!(!table_cache_enabled());
+    }
+
+    #[test]
+    fn layout_cache_hits_misses_persistent_distinction_and_clear() {
+        let mut cache = LayoutCache::new();
+        let mut out = Vec::new();
+        let ptr_a = 0x1000_0040u64;
+        let ptr_b = 0x2000_0080u64;
+
+        // Cold miss.
+        assert_eq!(cache.get(ptr_a, false, &mut out), None);
+        assert!(out.is_empty());
+
+        // Insert transient layout and verify hit appends cached entries.
+        let uav = UAV << CLASS_SHIFT;
+        cache.insert(ptr_a, false, 6, &[1, uav | 4]);
+        out.push(99);
+        assert_eq!(cache.get(ptr_a, false, &mut out), Some(6));
+        assert_eq!(out, [99, 1, uav | 4]);
+
+        // Same pointer with persistent=true is a distinct key (miss).
+        out.clear();
+        assert_eq!(cache.get(ptr_a, true, &mut out), None);
+        cache.insert(ptr_a, true, 8, &[0, 2, uav | 5]);
+        assert_eq!(cache.get(ptr_a, true, &mut out), Some(8));
+        assert_eq!(out, [0, 2, uav | 5]);
+
+        // Different pointer misses until inserted.
+        out.clear();
+        assert_eq!(cache.get(ptr_b, false, &mut out), None);
+        cache.insert(ptr_b, false, 2, &[0]);
+        assert_eq!(cache.get(ptr_b, false, &mut out), Some(2));
+        assert_eq!(out, [0]);
+
+        // Clear invalidates all entries.
+        cache.clear();
+        out.clear();
+        assert_eq!(cache.get(ptr_a, false, &mut out), None);
+        assert_eq!(cache.get(ptr_a, true, &mut out), None);
+        assert_eq!(cache.get(ptr_b, false, &mut out), None);
     }
 }
 
