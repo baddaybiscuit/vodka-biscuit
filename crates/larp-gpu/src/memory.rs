@@ -88,6 +88,8 @@ struct Memory {
     now: u64,
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
+    /// Last observed `crate::pieces::rebar::uav_epoch()`.
+    uav_epoch: u64,
 }
 
 /// A numbered copy.
@@ -215,6 +217,7 @@ impl Memory {
             frame: u64::MAX,
             now: crate::frame::current(),
             refused: Default::default(),
+            uav_epoch: 0,
         })
     }
 
@@ -442,6 +445,14 @@ impl Memory {
         let _ = self.map(address);
         let _ = self.map((address & !(CELL - 1)) + CELL);
     }
+
+    /// Pre-maps every section of every live direct-alloc `UavDefault` buffer so
+    /// BDA shaders dereferencing pointers stored in memory never fault on them.
+    fn sync_uav_defaults(&mut self) {
+        for at in crate::pieces::rebar::uav_section_starts() {
+            let _ = self.map(at);
+        }
+    }
 }
 
 /// Notes copy `c` named in frame `now`.
@@ -461,6 +472,29 @@ pub(crate) fn forget_heap(host: &HostHeap) {
         .as_mut()
         .and_then(|m| m.heaps.remove(&(std::ptr::from_ref(host) as usize)));
     drop(gone);
+}
+
+/// Releases numbered copies whose span overlaps `[start, end)` (e.g. a
+/// retired `pieces` buffer that is being dropped), emptying their directory
+/// entries immediately so a later buffer reusing the slot cannot alias them.
+pub(crate) fn forget_range(start: u64, end: u64) {
+    let mut guard = memory();
+    let Some(m) = guard.as_mut() else {
+        return;
+    };
+    let to_drop: Vec<usize> = m
+        .copies
+        .iter()
+        .enumerate()
+        .filter_map(|(n, c)| {
+            let c = c.as_ref()?;
+            let (cs, clen) = c.span();
+            (cs < end && cs.saturating_add(clen) > start).then_some(n)
+        })
+        .collect();
+    for n in to_drop {
+        m.give_back(n);
+    }
 }
 
 /// Where the directory is (diagnostics): 0 not made yet, 1 the PC's
@@ -579,10 +613,18 @@ pub(crate) fn ready(
     let m = guard.as_mut()?;
     let frame = crate::frame::current();
     m.now = frame;
+    let uav_epoch = crate::pieces::rebar::uav_epoch();
     if m.frame != frame {
         m.frame = frame;
         m.refused.clear();
         m.take_faults();
+        if uav_epoch != 0 {
+            m.uav_epoch = uav_epoch;
+            m.sync_uav_defaults();
+        }
+    } else if m.uav_epoch != uav_epoch {
+        m.uav_epoch = uav_epoch;
+        m.sync_uav_defaults();
     }
     for &address in addresses {
         m.name(address);

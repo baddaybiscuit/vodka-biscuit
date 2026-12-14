@@ -234,6 +234,43 @@ static TOTAL: [AtomicU64; n::COUNTS] = [const { AtomicU64::new(0) }; n::COUNTS];
 static LIVE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Live DEFAULT UAV pieces, their bytes, and DEFAULT buffers (now, not per frame).
 static LIVE_UAV: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Monotonic epoch bumped whenever a `BufferKind::UavDefault` backing buffer
+/// is created or dropped, so `crate::memory` can pre-map live `UavDefault`
+/// sections in the BDA directory before shaders dereference pointers to them.
+static UAV_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Current `UavDefault` buffer topology epoch (0 when no `UavDefault` buffer
+/// has ever been created).
+#[inline]
+pub(crate) fn uav_epoch() -> u64 {
+    UAV_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Section-start addresses (`LARGE`-stepped) for an iterator of `(slot, slots, kind)`.
+fn uav_section_starts_for(base: u64, entries: impl IntoIterator<Item = (u32, u32, BufferKind)>) -> Vec<u64> {
+    let mut out = Vec::new();
+    for (slot, slots, kind) in entries {
+        if kind != BufferKind::UavDefault {
+            continue;
+        }
+        let start = base + u64::from(slot) * LARGE;
+        for k in 0..slots {
+            out.push(start + u64::from(k) * LARGE);
+        }
+    }
+    out
+}
+
+/// Section-start addresses (`LARGE`-stepped) of all currently live
+/// `BufferKind::UavDefault` buffers, for `crate::memory` pre-mapping.
+pub(crate) fn uav_section_starts() -> Vec<u64> {
+    let g = state();
+    let Some(s) = g.as_ref() else {
+        return Vec::new();
+    };
+    let base = super::RANGE[0].load(Relaxed);
+    uav_section_starts_for(base, s.buffers.iter().map(|(&slot, b)| (slot, b.slots, b.kind)))
+}
 static BACKING: AtomicU64 = AtomicU64::new(0);
 static UAV_BACKING: AtomicU64 = AtomicU64::new(0);
 
@@ -610,6 +647,7 @@ fn new_uav_buffer(s: &mut State, slots: u32, size: u64, shared: bool, limit: u64
     let free = shared.then(|| std::collections::BTreeMap::from([(0u32, ((size - TAIL) / UNIT) as u32)]));
     s.buffers.insert(slot, Buffer { resource, slots, free, sparse: None, kind: BufferKind::UavDefault });
     LIVE_UAV[2].fetch_add(1, Relaxed);
+    UAV_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     Ok(slot)
 }
 
@@ -626,6 +664,7 @@ pub(super) fn dropped(b: &Buffer) {
         }
         BufferKind::UavDefault => {
             LIVE_UAV[2].fetch_sub(1, Relaxed);
+            UAV_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         BufferKind::Streamed => {}
     }
@@ -1148,5 +1187,31 @@ mod tests {
         assert!(!super::freed(0x1000));
         assert_eq!(super::lock_uav_default(0x1000, 256, false), None);
         assert!(!super::unlock_uav_default(0x1000, true));
+        assert_eq!(super::uav_epoch(), 0);
+        assert!(super::uav_section_starts().is_empty());
+    }
+
+    #[test]
+    fn uav_section_starts_covers_only_uav_default_and_multi_slot_sections() {
+        let base = 0x10_0000_0000u64;
+        let starts = super::uav_section_starts_for(
+            base,
+            [
+                (0, 1, super::BufferKind::Streamed),
+                (1, 1, super::BufferKind::Rebar(0x2000)),
+                (2, 1, super::BufferKind::UavDefault),
+                (4, 2, super::BufferKind::UavDefault),
+            ],
+        );
+        assert_eq!(
+            starts,
+            vec![
+                base + 2 * super::LARGE,
+                base + 4 * super::LARGE,
+                base + 5 * super::LARGE,
+            ]
+        );
+        // Safe no-op when BDA memory directory is not yet initialized.
+        crate::memory::forget_range(base + 2 * super::LARGE, base + 3 * super::LARGE);
     }
 }
