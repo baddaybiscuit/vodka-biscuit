@@ -66,6 +66,7 @@
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+    D3D12_COMMAND_QUEUE_PRIORITY_HIGH, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
 };
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
@@ -107,6 +108,44 @@ pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
         D3D12_COMMAND_LIST_TYPE_COMPUTE
     } else {
         D3D12_COMMAND_LIST_TYPE_DIRECT
+    }
+}
+
+fn parse_compute_high_prio(raw: Option<&str>, async_on: bool) -> bool {
+    async_on
+        && raw
+            .map(str::trim)
+            .is_some_and(|v| v.eq_ignore_ascii_case("1")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes"))
+}
+
+/// `VODKA_COMPUTE_HIGH_PRIO=1` (default off): create the host async compute
+/// command queue with `D3D12_COMMAND_QUEUE_PRIORITY_HIGH` (`100`) instead of
+/// normal priority. Only applies when [`async_compute`] is enabled.
+pub(crate) fn compute_high_prio() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_compute_high_prio(
+            std::env::var("VODKA_COMPUTE_HIGH_PRIO").ok().as_deref(),
+            async_compute(),
+        );
+        if on {
+            tracing::info!(
+                "host queues: async compute queue priority HIGH (VODKA_COMPUTE_HIGH_PRIO=1)"
+            );
+        }
+        on
+    })
+}
+
+/// The D3D12 command queue priority for host queue [`COMPUTE`].
+pub(crate) fn compute_priority() -> i32 {
+    if compute_high_prio() {
+        D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0
+    } else {
+        D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0
     }
 }
 
@@ -487,4 +526,26 @@ pub(crate) fn line(frames: f64) {
         u[GRAPHICS][2],
         u[COMPUTE][2],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_high_prio_parsing() {
+        assert!(!parse_compute_high_prio(None, true));
+        assert!(!parse_compute_high_prio(Some(""), true));
+        assert!(!parse_compute_high_prio(Some("0"), true));
+        assert!(!parse_compute_high_prio(Some("false"), true));
+        assert!(!parse_compute_high_prio(Some("off"), true));
+        assert!(parse_compute_high_prio(Some("1"), true));
+        assert!(parse_compute_high_prio(Some(" true "), true));
+        assert!(parse_compute_high_prio(Some("ON"), true));
+        assert!(parse_compute_high_prio(Some("yes"), true));
+        // Requires async compute to be active.
+        assert!(!parse_compute_high_prio(Some("1"), false));
+        assert_eq!(D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0, 100);
+        assert_eq!(D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0, 0);
+    }
 }

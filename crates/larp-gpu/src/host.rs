@@ -2378,6 +2378,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         })?;
         let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: crate::queues::compute_type(),
+            Priority: crate::queues::compute_priority(),
             ..Default::default()
         })?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
@@ -7581,6 +7582,59 @@ fn hand_back(back: &[Declared]) {
     }
 }
 
+/// Default threshold in KiB for `VODKA_INLINE_TINY_COPIES`.
+const DEFAULT_INLINE_TINY_COPIES_KB: u64 = 256;
+
+fn parse_inline_tiny_copies(enabled_raw: Option<&str>, kb_raw: Option<&str>) -> Option<u64> {
+    let enabled = enabled_raw
+        .map(str::trim)
+        .is_some_and(|v| {
+            v.eq_ignore_ascii_case("1")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes")
+        });
+    if !enabled {
+        return None;
+    }
+    let kb = kb_raw
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_INLINE_TINY_COPIES_KB);
+    if kb == 0 {
+        return None;
+    }
+    Some(kb.saturating_mul(1024))
+}
+
+fn should_inline_tiny_copies(total_bytes: u64, limit: Option<u64>, copies_unsignalled: bool, has_coalesce: bool) -> bool {
+    let Some(max_bytes) = limit else {
+        return false;
+    };
+    has_coalesce && !copies_unsignalled && total_bytes > 0 && total_bytes <= max_bytes
+}
+
+/// `VODKA_INLINE_TINY_COPIES=1` (default off) with optional
+/// `VODKA_INLINE_TINY_COPIES_KB` (default `256`): returns `Some(max_bytes)`
+/// when tiny `small_send` uploads should be recorded inline into the graphics
+/// submission's [`PreludeSends`] instead of bouncing through the copy queue.
+fn inline_tiny_copies_limit() -> Option<u64> {
+    static LIMIT: OnceLock<Option<u64>> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let limit = parse_inline_tiny_copies(
+            std::env::var("VODKA_INLINE_TINY_COPIES").ok().as_deref(),
+            std::env::var("VODKA_INLINE_TINY_COPIES_KB").ok().as_deref(),
+        );
+        if let Some(bytes) = limit {
+            tracing::info!(
+                max_bytes = bytes,
+                max_kb = bytes / 1024,
+                "host copies: inline tiny copies on graphics queue enabled (VODKA_INLINE_TINY_COPIES=1)"
+            );
+        }
+        limit
+    })
+}
+
 /// Whether pre-submission helper lists on `GRAPHICS` (`object_send`,
 /// `texture_drain`, `mips_send`, `readback_up`) coalesce into the submission's
 /// `ExecuteCommandLists` batch instead of submitting separate
@@ -8132,7 +8186,7 @@ impl Host {
     /// behind every compute flight the card may still run: the layer copies
     /// it back behind its writers, and no rule of the title's read so far
     /// orders a CPU write into it against that.
-    fn small_send(&self, number: u64, coalesce: Option<&mut PreludeSends>) {
+    fn small_send(&self, number: u64, mut coalesce: Option<&mut PreludeSends>) {
         let _zone = larp_tracy::zone!("small_send");
         let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
         if owned.is_empty() {
@@ -8145,31 +8199,134 @@ impl Host {
         // so it never writes into unmapped or still-in-flight aliased tiles.
         crate::poolheap::send(self);
         if !up.is_empty() {
-            let copies: Vec<_> = up
-                .iter()
-                .map(|send| CopyUp {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: &send.copy.buffer,
-                    from: &send.upload,
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
-                })
-                .collect();
-            self.copies_behind_tiles();
-            self.copy_send(number, &copies);
-            // Until this submission has finished (it is counted started),
-            // whose queue runs behind the copies: the copies they go into,
-            // and the upload buffers of their own (an arena's piece is kept
-            // by its arena until then).
+            let total_bytes: u64 = up.iter().fold(0u64, |acc, send| acc.saturating_add(send.len));
+            let inline = should_inline_tiny_copies(
+                total_bytes,
+                inline_tiny_copies_limit(),
+                COPIES_UNSIGNALLED.load(Ordering::Relaxed),
+                coalesce.is_some(),
+            );
+            if inline && let Some(batch) = coalesce.as_deref_mut() {
+                self.inline_tiny_copies_send(number, up, batch);
+            } else {
+                let copies: Vec<_> = up
+                    .iter()
+                    .map(|send| CopyUp {
+                        class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                        to: &send.copy.buffer,
+                        from: &send.upload,
+                        offset: send.offset,
+                        at: 0,
+                        len: send.len,
+                    })
+                    .collect();
+                self.copies_behind_tiles();
+                self.copy_send(number, &copies);
+                // Until this submission has finished (it is counted started),
+                // whose queue runs behind the copies: the copies they go into,
+                // and the upload buffers of their own (an arena's piece is kept
+                // by its arena until then).
+                for send in up {
+                    if send.own_buffer() {
+                        retire(send.upload);
+                    }
+                    retire(send.copy);
+                }
+            }
+        }
+        self.readback_up_send(number, owned, coalesce);
+    }
+
+    /// Records tiny non-readback `small_send` uploads directly into the
+    /// graphics submission's [`PreludeSends`] batch instead of bouncing through
+    /// the copy queue + cross-queue fence wait.
+    ///
+    /// D3D12 resource states: each destination buffer rests in `COMMON` between
+    /// submissions, implicitly promotes to `COPY_DEST` on `CopyBufferRegion`,
+    /// and is explicitly transitioned back `COPY_DEST -> COMMON` at the end of
+    /// this helper list so subsequent lists in the same `ExecuteCommandLists`
+    /// batch observe the copied bytes without relying on submit-end decay.
+    ///
+    /// Cross-queue ordering: sets `sends_made` so the submission's deferred
+    /// graphics fence signal updates `sends_at`, ordering subsequent compute
+    /// queue submissions behind these inline copies.
+    fn inline_tiny_copies_send(&self, number: u64, up: Vec<crate::shadow::OwnedSend>, batch: &mut PreludeSends) {
+        let copies: Vec<_> = up
+            .iter()
+            .map(|send| CopyUp {
+                class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                to: &send.copy.buffer,
+                from: &send.upload,
+                offset: send.offset,
+                at: 0,
+                len: send.len,
+            })
+            .collect();
+        let upload = |index: usize| copies[index].upload();
+        let plan = copy_stream::prepare(copies.len(), upload);
+        if plan.is_empty() {
             for send in up {
                 if send.own_buffer() {
                     retire(send.upload);
                 }
                 retire(send.copy);
             }
+            return;
         }
-        self.readback_up_send(number, owned, coalesce);
+        let Some((lease, list)) = self.small_list() else {
+            fail(format_args!("no host list to send inline tiny copies"));
+        };
+        crate::cardzones::layer(&list, false, "layer: inline tiny copies");
+        let mut counts = [0u64; 2 * COPY_CLASSES];
+        // SAFETY: the list's last submission finished; live buffers (held
+        // with the list until this submission finishes).
+        let sent = unsafe {
+            (|| -> windows::core::Result<()> {
+                let mut seen = std::collections::HashSet::with_capacity(up.len());
+                let mut to_common = Vec::with_capacity(up.len());
+                plan.emit(upload, |index, at, offset, len| {
+                    let copy = &copies[index];
+                    list.CopyBufferRegion(copy.to, at, copy.from, offset, len);
+                    counts[2 * copy.class as usize] += 1;
+                    counts[2 * copy.class as usize + 1] += len;
+                    if seen.insert(copy.to.as_raw() as usize) {
+                        to_common.push(transition(
+                            copy.to,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_COMMON,
+                        ));
+                    }
+                });
+                if !to_common.is_empty() {
+                    list.ResourceBarrier(&to_common);
+                }
+                crate::cardzones::layer_close(&list);
+                crate::submitzones::host(|| -> windows::core::Result<()> {
+                    list.Close()?;
+                    batch.push(list.cast()?);
+                    Ok(())
+                })?;
+                Ok(())
+            })()
+        };
+        if let Err(e) = sent {
+            fail(format_args!("inline tiny copies could not be recorded on graphics queue ({e})"));
+        }
+        crate::cardzones::layer_prepend(&list, crate::queues::GRAPHICS);
+        self.sends_made.store(true, Ordering::Relaxed);
+        for (counter, count) in COPY_COUNTS.iter().zip(counts) {
+            if count != 0 {
+                counter.fetch_add(count, Ordering::Relaxed);
+            }
+        }
+        let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(up.len());
+        for send in up {
+            if send.own_buffer() {
+                retire(send.upload);
+            }
+            held.push(send.copy);
+        }
+        keep_small(number, (lease, list), held);
     }
 
     fn readback_up_send(&self, number: u64, owned: Vec<crate::shadow::OwnedSend>, coalesce: Option<&mut PreludeSends>) {
@@ -19084,5 +19241,34 @@ mod removal_report_tests {
         assert!(text.contains("; command 3 (op 42 DispatchMesh): first"), "{text}");
         assert!(text.contains("; command 5 (op 42 DispatchMesh): second"), "{text}");
         assert!(!text.contains("command 7"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod inline_tiny_copies_tests {
+    use super::*;
+
+    #[test]
+    fn env_parsing_defaults_off_and_honors_kb() {
+        assert_eq!(parse_inline_tiny_copies(None, None), None);
+        assert_eq!(parse_inline_tiny_copies(Some("0"), None), None);
+        assert_eq!(parse_inline_tiny_copies(Some("false"), Some("128")), None);
+        assert_eq!(parse_inline_tiny_copies(Some("1"), None), Some(256 * 1024));
+        assert_eq!(parse_inline_tiny_copies(Some("true"), Some("64")), Some(64 * 1024));
+        assert_eq!(parse_inline_tiny_copies(Some("YES"), Some(" 512 ")), Some(512 * 1024));
+        assert_eq!(parse_inline_tiny_copies(Some("1"), Some("0")), None);
+        assert_eq!(parse_inline_tiny_copies(Some("1"), Some("invalid")), Some(256 * 1024));
+    }
+
+    #[test]
+    fn threshold_and_guard_gating() {
+        let limit = Some(256 * 1024);
+        assert!(should_inline_tiny_copies(1, limit, false, true));
+        assert!(should_inline_tiny_copies(256 * 1024, limit, false, true));
+        assert!(!should_inline_tiny_copies(256 * 1024 + 1, limit, false, true));
+        assert!(!should_inline_tiny_copies(0, limit, false, true));
+        assert!(!should_inline_tiny_copies(1024, None, false, true));
+        assert!(!should_inline_tiny_copies(1024, limit, true, true));
+        assert!(!should_inline_tiny_copies(1024, limit, false, false));
     }
 }
