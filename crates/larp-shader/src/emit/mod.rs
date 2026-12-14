@@ -2340,4 +2340,18 @@ mod paired_retry_tests {
         assert!(has_clamp(false), "default off must emit umin offset clamp");
         assert!(!has_clamp(true), "VODKA_NATIVE_BOUNDS=1 must omit umin offset clamp");
     }
+
+    #[test]
+    fn inline_shift_slot_mask_recovers_stride_index_before_umin_clamp() {
+        let last = shader::SLOT_STRIDES_COUNT - 1;
+        for slot in [0u32, 1, 42, 1024, last] {
+            for shift in [4u32, 8, 12] {
+                let packed = pack_inline_shift(slot, shift);
+                // Without masking, packed >= (1 << 29) > last so umin would wrongly clamp to `last`.
+                assert_eq!(packed.min(last), last);
+                // With INLINE_SHIFT_SLOT_MASK before umin, the exact slot is preserved.
+                assert_eq!((packed & INLINE_SHIFT_SLOT_MASK).min(last), slot);
+            }
+        }
+    }
 }
