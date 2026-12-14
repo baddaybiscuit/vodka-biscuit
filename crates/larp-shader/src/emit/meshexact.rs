@@ -250,7 +250,7 @@ pub(super) fn plan(p: &Program, export_blocks: &HashSet<usize>, alloc_req: u16) 
                         return Err(SHAPE);
                     }
                     (Count::Const(k), Count::Value(pr))
-                } else if k & 0xFFF == 0 {
+                } else if k != 0 && k & 0xFFF == 0 {
                     (Count::Value(v), Count::Const((k >> 12) & 0xFFF))
                 } else {
                     return Err(SHAPE);
@@ -263,7 +263,7 @@ pub(super) fn plan(p: &Program, export_blocks: &HashSet<usize>, alloc_req: u16) 
                         return Err(SHAPE);
                     }
                     (Count::Const(k), Count::Value(pr))
-                } else if k & 0xFFF == 0 {
+                } else if k != 0 && k & 0xFFF == 0 {
                     (Count::Value(v), Count::Const((k >> 12) & 0xFFF))
                 } else {
                     return Err(SHAPE);
