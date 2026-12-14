@@ -13,6 +13,8 @@ use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use larp_game::hooks::{Function, HeapEvents, ViewItems};
 use larp_hle::heapfeed::{self, Event};
 
+mod tpage;
+
 /// The build's table and the image's base, set before the first detour is
 /// placed.
 static TABLE: OnceLock<(HeapEvents, usize)> = OnceLock::new();
@@ -220,6 +222,7 @@ extern "system" fn flipping() -> u64 {
         // update thread with the render thread idle, so each heap's base and
         // cursors are those of the ending frame.
         unsafe { flip_ranges(t, *image) };
+        tpage::flipped();
         let flips = FLIPS.fetch_add(1, Ordering::Relaxed) + 1;
         if flips % FLIPS_PER_LINE == 0 {
             print_seen();
@@ -475,8 +478,11 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
             freed.push(memory);
             release_page(pool, memory, page);
         });
-        walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
+        walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |pool, memory, page| {
             if memory != 0 && memory != held.kept && !freed.contains(&memory) {
+                if tpage::on() {
+                    tpage::retired(pool, memory, memory + page);
+                }
                 heapfeed::written(memory, page, Event::TransientRetired);
             }
         });
@@ -514,8 +520,11 @@ fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
             end
         }
     };
-    if top > memory {
-        heapfeed::written(memory, top - memory, Event::TransientRelease);
+    // Below a proven final cursor nothing of this lifetime was handed out (`tpage`).
+    let proven = if tpage::on() { tpage::released(pool, memory, end, mark) } else { None };
+    let from = tpage::release_from(memory, proven, tpage::cursor_on());
+    if top > from {
+        heapfeed::written(from, top - from, Event::TransientRelease);
     }
 }
 
@@ -712,6 +721,9 @@ extern "system" fn discarding(queue: usize, batch: usize) -> u64 {
             walk_freed(t, *image, batch, |pool, memory, _| {
                 if let Some(mark) = pool.and_then(|p| p.mark(memory)) {
                     mark.store(0, Ordering::Release);
+                }
+                if tpage::on() {
+                    tpage::discarded(pool, memory);
                 }
             })
         };
@@ -1606,6 +1618,7 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
         }
     }
     heapfeed::hooked();
+    tpage::install(base);
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
 }
 
