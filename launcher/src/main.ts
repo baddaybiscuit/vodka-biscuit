@@ -4847,9 +4847,9 @@ function mountShell(): void {
 
       <div class="shell">
         <aside class="rail" aria-label="${tx('Launcher navigation')}">
-          <div class="wordmark" data-tauri-drag-region aria-label="vodka-biscuit ${tx('by skuza')}">
+          <div class="wordmark" data-tauri-drag-region aria-label="vodka-biscuit">
             <span class="wordmark-name" data-tauri-drag-region>vodka-biscuit</span>
-            <span class="wordmark-by" data-tauri-drag-region>${tx('by skuza')}</span>
+            <button type="button" class="wordmark-by wordmark-link" data-action="open-link" data-link="biscuit-x" title="https://x.com/bad_day_biscuit">@bad_day_biscuit</button>
           </div>
           <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="${tx('Primary views')}">
             ${TABS.map(
@@ -4867,7 +4867,11 @@ function mountShell(): void {
             ).join('')}
           </nav>
           <div class="rail-footer">
-            <div class="rail-links">
+            <div class="rail-credit" aria-label="Based on Vodka ${tx('by skuza')}">
+              <span class="rail-credit-title">Based on Vodka</span>
+              <span class="rail-credit-by">${tx('by skuza')}</span>
+            </div>
+            <div class="rail-links rail-links--subtle">
               <button type="button" class="rail-link fluxer" data-action="open-link" data-link="fluxer" title="${tx('Join the VODKA server on Fluxer')}">
                 <span class="rail-link-icon">${icons.chat}</span>
                 <span class="rail-link-text"><strong>${tx('Join Fluxer')}</strong><small>${tx('VODKA community')}</small></span>
