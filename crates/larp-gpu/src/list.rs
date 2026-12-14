@@ -2854,6 +2854,8 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
 
 /// [`defer_write`] into host list `list`.
 fn defer_write_on(list: &crate::host::HostList, address: u64, what: Written, bytes: usize) {
+    // At a direct-alloc ReBAR piece's address: into its mapping, the card's memory.
+    let address = crate::pieces::rebar::system_of(address).unwrap_or(address);
     // At a piece's address (`crate::pieces`): not memory; refused (counted).
     if crate::pieces::holds(address, bytes as u64) {
         crate::pieces::refused(crate::pieces::Refused::ListWrite, address, bytes as u64);

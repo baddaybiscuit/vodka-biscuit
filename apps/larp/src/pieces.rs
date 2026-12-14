@@ -168,11 +168,21 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
         desc[40..48].copy_from_slice(&shape.to_le_bytes());
         let flags = ((u32::from(bind) >> 5) | (u32::from(bind) << 13)) & 0x20004;
         desc[48..52].copy_from_slice(&flags.to_le_bytes());
+        // `VODKA_DIRECT_ALLOC=1`: memory in CPU-mapped card memory (`GPU_UPLOAD`),
+        // and the piece's address the GPU reads it at (`larp_gpu::pieces::rebar`).
+        let mut rebar = None;
         let memory = if init == 0 || get::<u64>(init + 0x10) == 0 {
             let mem_flags = get::<u8>(buf + 0x10);
-            // SAFETY: the title's allocator, four integer arguments.
-            let alloc: extern "system" fn(u64, u64, u64, u64) -> u64 = std::mem::transmute(a.f(c.alloc_gpu_memory));
-            let memory = alloc(u64::from(mem_flags >> 3 & 3), u64::from(mem_flags & 3), u64::from(size), 16);
+            rebar = larp_hle::pieces::rebar::make(buf, get::<usize>(buf), size as usize, bind);
+            let memory = match rebar {
+                Some((system, _)) => system as u64,
+                None => {
+                    // SAFETY: the title's allocator, four integer arguments.
+                    let alloc: extern "system" fn(u64, u64, u64, u64) -> u64 =
+                        std::mem::transmute(a.f(c.alloc_gpu_memory));
+                    alloc(u64::from(mem_flags >> 3 & 3), u64::from(mem_flags & 3), u64::from(size), 16)
+                }
+            };
             if memory == 0 {
                 return false;
             }
@@ -186,7 +196,9 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
         };
         // Where the GPU reads the bytes, and where the CPU has them.
         let mut piece = None;
-        let (gpu, system) = if larp_hle::pieces::holds(memory, 1) {
+        let (gpu, system) = if let Some((_, address)) = rebar {
+            (address, memory)
+        } else if larp_hle::pieces::holds(memory, 1) {
             (memory, larp_hle::pieces::system(memory).unwrap_or(memory))
         } else {
             piece = larp_hle::pieces::make(buf, get::<usize>(buf), memory as usize, size as usize, bind);

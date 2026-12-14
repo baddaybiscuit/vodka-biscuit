@@ -4428,6 +4428,8 @@ fn give_sizes(
             continue;
         };
         for &dest in &job.posts {
+            // At a direct-alloc ReBAR piece's address: its mapping, the card's memory.
+            let dest = crate::pieces::rebar::system_of(dest).unwrap_or(dest);
             // At a piece's address (`crate::pieces`): not memory; refused.
             if crate::pieces::holds(dest, 8) {
                 crate::pieces::refused(crate::pieces::Refused::PostBuild, dest, 8);

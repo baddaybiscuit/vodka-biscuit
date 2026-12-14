@@ -255,6 +255,11 @@ extern "system" fn wc_heap_alloc(allocator: u64, size: u64, align: u64) -> u64 {
 /// In place of `xmem_extheap_free_vfn(allocator, address)`: the pages only
 /// this allocation holds are given back, then the function as it was.
 extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
+    // Memory of a direct-alloc ReBAR buffer (`larp_gpu::pieces::rebar`):
+    // released there, never the title allocator's.
+    if larp_hle::pieces::rebar::freed(at as usize) {
+        return 0;
+    }
     larp_hle::wcdemand::freeing(allocator as usize, at as usize);
     // SAFETY: the function as it was, with its arguments; its `rax` is passed back.
     let original: extern "system" fn(u64, u64) -> u64 =
@@ -902,12 +907,16 @@ extern "system" fn pager_init(window_size: u64, _pool_size: u64) -> u64 {
         return 0;
     }
     larp_hle::pager::open(arena as usize, size);
+    // With `VODKA_DIRECT_ALLOC=1`, the pieces range extends past the streamed
+    // pieces' slots for direct-alloc ReBAR pieces (`larp_gpu::pieces::rebar`).
+    let span = size + larp_hle::pieces::rebar::span();
     let pieces =
-        larp_hle::modules::xmem::XMemVirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE, 0x21, PAGE_READWRITE);
+        larp_hle::modules::xmem::XMemVirtualAlloc(std::ptr::null_mut(), span, MEM_RESERVE, 0x21, PAGE_READWRITE);
     if pieces.is_null() {
-        larp_hle::pieces::not_reserved(size);
+        larp_hle::pieces::not_reserved(span);
     } else {
-        larp_hle::pieces::open(pieces as usize, size);
+        larp_hle::pieces::open(pieces as usize, span);
+        larp_hle::pieces::rebar::opened(size);
     }
     // SAFETY: the title's globals, as above; no title thread reads them
     // before the init returns.
