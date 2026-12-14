@@ -262,7 +262,7 @@ pub(crate) extern "system" fn wait(
     };
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A poll: its time is up before the clock's next tick can come.
-    let poll = limit < clock_interval();
+    let poll = !immediate && limit < clock_interval();
     let _timed = crate::framewaits::call(if poll {
         crate::framewaits::Call::EventPoll
     } else {

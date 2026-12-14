@@ -40,6 +40,7 @@ trace_entry!(transient_allocate, ALLOCATE, (allocator: usize, size: u32, alignme
 trace_entry!(transient_reserve, RESERVE, (allocator: usize, size: u32) -> usize, u64::from(size));
 trace_entry!(storage_submit, SUBMIT, (owner: usize, request: usize) -> u64, request as u64);
 trace_entry!(storage_wait, WAIT, (owner: usize, request: usize) -> u64, request as u64);
+trace_entry!(storage_map, MAP, (batch: usize) -> (), batch as u64);
 
 macro_rules! trace_call {
     ($hook:ident, $rva:expr, $ret:ty, $detail:expr) => {
@@ -49,7 +50,7 @@ macro_rules! trace_call {
             // SAFETY: the checked call site calls this target with this ABI.
             let original: extern "system" fn() -> $ret = unsafe { std::mem::transmute(target) };
             let result = original();
-            record(stringify!($hook), started, $detail(result));
+            record(stringify!($hook), started, ($detail)(result));
             result
         }
     };
@@ -58,6 +59,7 @@ macro_rules! trace_call {
 trace_call!(gameplay_trim, 0xb1_8ce0, (), |_| 0);
 trace_call!(pressure_trim, 0xb1_8ce0, (), |_| 0);
 trace_call!(handoff_poll, 0x23c_b280, u8, u64::from);
+trace_call!(handoff_block, 0x23c_eeb0, (), |_| 0);
 
 static TIMER: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn timer_update() {
@@ -140,6 +142,13 @@ pub fn install(hash: &str, base: usize) -> anyhow::Result<()> {
             storage_wait as *const () as usize,
             &WAIT,
         )?;
+        larp_loader::detour(
+            base + 0xf2_c470,
+            &[0x55, 0x41, 0x57, 0x41, 0x56],
+            &[],
+            storage_map as *const () as usize,
+            &MAP,
+        )?;
         larp_loader::call_site(
             base + 0x23c_f786,
             &[0xe8, 0x55, 0x95, 0x74, 0xfe],
@@ -154,6 +163,11 @@ pub fn install(hash: &str, base: usize) -> anyhow::Result<()> {
             base + 0x23c_f716,
             &[0xe8, 0x65, 0xbb, 0xff, 0xff],
             handoff_poll as *const () as usize,
+        )?;
+        larp_loader::call_site(
+            base + 0x23c_f730,
+            &[0xe8, 0x7b, 0xf7, 0xff, 0xff],
+            handoff_block as *const () as usize,
         )?;
         larp_loader::detour(
             base + 0x222_64d0,
