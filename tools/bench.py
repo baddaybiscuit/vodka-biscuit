@@ -214,6 +214,7 @@ def main():
     parser.add_argument("--duration", type=int, default=45)
     parser.add_argument("--frame-rate", type=int, default=1000, help="requested title setting; verify pacing in stats.json")
     parser.add_argument("--cache-seed", type=Path, help="copy the same existing cache into each arm before warming")
+    parser.add_argument("--cache-root", type=Path, help="use cache-a/cache-b already in this folder, in place")
     parser.add_argument("--capture", action="store_true", help="save world screenshots during run or ABBA warm-ups")
     args = parser.parse_args()
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", args.tag):
@@ -235,7 +236,7 @@ def main():
     output.mkdir(parents=True)
     global OUTPUT
     OUTPUT = output
-    if args.cache_seed:
+    if args.cache_seed and not args.cache_root:
         resources()
         seed_size = sum(path.stat().st_size for path in args.cache_seed.rglob("*") if path.is_file())
         if shutil.disk_usage(output).free < 12 * 2**30 + len(specifications) * seed_size:
@@ -248,7 +249,7 @@ def main():
         label = "warm" if args.mode == "abba" and index <= 2 else "timed"
         name = f"{index:02}-{label}-{arm}"
         capture = args.capture and (args.mode == "run" or label == "warm")
-        result = run(specifications[arm], output / f"cache-{arm}", output / name, args, capture)
+        result = run(specifications[arm], (args.cache_root or output).resolve() / f"cache-{arm}", output / name, args, capture)
         if label == "timed":
             results.append({"arm": arm, "run": name, **result})
     (output / "results.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
