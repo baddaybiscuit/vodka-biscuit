@@ -400,6 +400,7 @@ const TURBO_PRESET_ENV: &[(&str, &str)] = &[
     ("VODKA_RTAS_OPT", "1"),
     ("VODKA_GLOBAL_WAVE64_OPT", "1"),
     ("VODKA_MESH_OPT", "1"),
+    ("VODKA_FOLD_PRELUDE_BARRIERS", "1"),
 ];
 
 fn apply_turbo_preset(child: &mut Command, has_user_env: impl Fn(&str) -> bool) {

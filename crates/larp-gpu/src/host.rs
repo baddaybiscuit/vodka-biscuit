@@ -10649,10 +10649,8 @@ impl Host {
     /// send's `kind` (a `SEND_` place of `crate::queues`). The send is
     /// marked for the compute queue's lists ([`Host::sends_signal`]).
     fn graphics_send(&self, kind: usize, touches: impl Fn(&Touch) -> bool) {
+        self.sends_made.store(true, Ordering::Relaxed);
         let prune = prune_cross_queue_waits();
-        if !(prune && kind == crate::queues::SEND_READBACK) {
-            self.sends_made.store(true, Ordering::Relaxed);
-        }
         let tracked = graphics_send_kind_tracked(kind);
         let decided = self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
             graphics_send_target(flights, waited, prune, tracked, &touches)
@@ -18957,8 +18955,7 @@ mod mips_retire_batch_tests {
 /// Default-off opt-in (`VODKA_PRUNE_CROSS_QUEUE_WAITS=1`) to prune provably
 /// redundant cross-queue `WHY_UNTOLD` / `WHY_SEND` waits when tracked
 /// `Touch` metadata proves no in-flight compute submission touches the
-/// graphics send's resources (and to avoid signalling `sends_at` on
-/// read-only GPU->CPU `SEND_READBACK` copies).
+/// graphics send's resources.
 fn prune_cross_queue_waits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
