@@ -85,6 +85,40 @@ pub fn mesh_exact_setting() -> (MeshExact, Option<&'static str>) {
 thread_local! {
     /// The mode a lowering on this thread runs in, over the switch ([`with_mode`]).
     static FORCE: Cell<Option<MeshExact>> = const { Cell::new(None) };
+    /// Thread-local override for `VODKA_MESH_OPT` ([`with_mesh_opt`]).
+    static FORCE_OPT: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+fn parse_mesh_opt(v: Option<&str>) -> bool {
+    let Some(v) = v else { return false };
+    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true")
+}
+
+/// Whether `VODKA_MESH_OPT=1` is active (default OFF; part of `crate::SWITCHES`).
+/// Enables provably safe `mesh_pre_cull` elision and widened `m0` count matching.
+pub fn mesh_opt() -> bool {
+    if let Some(forced) = FORCE_OPT.get() {
+        return forced;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let v = std::env::var_os("VODKA_MESH_OPT");
+        parse_mesh_opt(v.as_ref().map(|v| v.to_string_lossy()).as_deref())
+    })
+}
+
+/// Runs `f` with `VODKA_MESH_OPT` overridden on this thread.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn with_mesh_opt<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&FORCE_OPT, Some(on), f)
+}
+
+/// A mesh output count extracted from `m0`: either a dynamic IR value or a
+/// compile-time constant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Count {
+    Value(Value),
+    Const(u32),
 }
 
 /// The mode translations run in: `LARP_MESH_EXACT` (part of the shader
@@ -105,19 +139,28 @@ pub(super) fn with_mode<R>(m: MeshExact, f: impl FnOnce() -> R) -> R {
 }
 
 /// Where the counts are and where the call goes.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Plan {
     /// IR block D: the request block's immediate dominator; the call goes at its exit.
     pub block: usize,
-    pub vertices: Value,
-    pub primitives: Value,
+    pub vertices: Count,
+    pub primitives: Count,
 }
 
 const SHAPE: &str = "m0 shape";
 
+fn const_u32(op: &Operand) -> Option<u32> {
+    match *op {
+        Operand::Const(c) if (128..=192).contains(&c) => Some((c - 128) as u32),
+        Operand::Literal(k) => Some(k),
+        _ => None,
+    }
+}
+
 /// The count plan of mesh program `p` whose exports lie in `export_blocks`,
 /// or why there is none.
 pub(super) fn plan(p: &Program, export_blocks: &HashSet<usize>, alloc_req: u16) -> Result<Plan, &'static str> {
+    let opt = mesh_opt();
     let requests: Vec<(usize, usize)> = p
         .blocks
         .iter()
@@ -147,6 +190,10 @@ pub(super) fn plan(p: &Program, export_blocks: &HashSet<usize>, alloc_req: u16) 
             _ => None,
         }
     };
+    let const_src = |inst: &crate::ir::Inst, k: usize| -> Option<u32> {
+        let Fields::Sop { src, .. } = &inst.fields else { return None };
+        const_u32(src.get(k)?)
+    };
     // a value through its plain copies
     let moves = |mut v: Value| -> Value {
         for _ in 0..64 {
@@ -161,27 +208,77 @@ pub(super) fn plan(p: &Program, export_blocks: &HashSet<usize>, alloc_req: u16) 
         v
     };
     let m0 = inst_at((a, ri)).read(Reg::S(M0)).ok_or(SHAPE)?;
-    let or = def.get(&moves(m0)).map(|&s| inst_at(s)).ok_or(SHAPE)?;
-    if or.name() != "s_or_b32" {
-        return Err(SHAPE);
-    }
-    let sides = [scalar_src(or, 0).ok_or(SHAPE)?, scalar_src(or, 1).ok_or(SHAPE)?].map(|w| moves(w));
+    let root = def.get(&moves(m0)).map(|&s| inst_at(s)).ok_or(SHAPE)?;
     let shifted = |v: Value| -> Option<Value> {
         let inst = def.get(&v).map(|&s| inst_at(s))?;
         let Fields::Sop { src, .. } = &inst.fields else { return None };
         let by_12 = matches!(src.get(1), Some(Operand::Const(140)) | Some(Operand::Literal(12)));
-        (inst.name() == "s_lshl_b32" && by_12).then(|| scalar_src(inst, 0)).flatten().map(|w| moves(w))
+        if inst.name() == "s_lshl_b32" && by_12 {
+            return scalar_src(inst, 0).map(&moves);
+        }
+        if opt && inst.name() == "s_mul_i32" {
+            if matches!(src.get(1), Some(Operand::Literal(4096))) {
+                return scalar_src(inst, 0).map(&moves);
+            }
+            if matches!(src.get(0), Some(Operand::Literal(4096))) {
+                return scalar_src(inst, 1).map(&moves);
+            }
+        }
+        None
     };
-    let (vertices, primitives) = match (shifted(sides[0]), shifted(sides[1])) {
-        (None, Some(pr)) => (sides[0], pr),
-        (Some(pr), None) => (sides[1], pr),
-        _ => return Err(SHAPE),
+    let (vertices, primitives) = if opt && root.name() == "s_mov_b32" {
+        let k = const_src(root, 0).ok_or(SHAPE)?;
+        (Count::Const(k & 0xFFF), Count::Const((k >> 12) & 0xFFF))
+    } else {
+        let valid_comb = root.name() == "s_or_b32"
+            || (opt && matches!(root.name(), "s_add_u32" | "s_add_i32"));
+        if !valid_comb {
+            return Err(SHAPE);
+        }
+        let s0 = scalar_src(root, 0).map(&moves);
+        let s1 = scalar_src(root, 1).map(&moves);
+        match (s0, s1) {
+            (Some(v0), Some(v1)) => match (shifted(v0), shifted(v1)) {
+                (None, Some(pr)) => (Count::Value(v0), Count::Value(pr)),
+                (Some(pr), None) => (Count::Value(v1), Count::Value(pr)),
+                _ => return Err(SHAPE),
+            },
+            (Some(v), None) if opt => {
+                let k = const_src(root, 1).ok_or(SHAPE)?;
+                if let Some(pr) = shifted(v) {
+                    if k > 0xFFF {
+                        return Err(SHAPE);
+                    }
+                    (Count::Const(k), Count::Value(pr))
+                } else if k & 0xFFF == 0 {
+                    (Count::Value(v), Count::Const((k >> 12) & 0xFFF))
+                } else {
+                    return Err(SHAPE);
+                }
+            }
+            (None, Some(v)) if opt => {
+                let k = const_src(root, 0).ok_or(SHAPE)?;
+                if let Some(pr) = shifted(v) {
+                    if k > 0xFFF {
+                        return Err(SHAPE);
+                    }
+                    (Count::Const(k), Count::Value(pr))
+                } else if k & 0xFFF == 0 {
+                    (Count::Value(v), Count::Const((k >> 12) & 0xFFF))
+                } else {
+                    return Err(SHAPE);
+                }
+            }
+            _ => return Err(SHAPE),
+        }
     };
     // V and P: made outside the request block (not by its instructions, not by its joins)
     let phis_a: HashSet<Value> = p.blocks[a].phis.iter().map(|phi| phi.value).collect();
-    for v in [vertices, primitives] {
-        if def.get(&v).is_some_and(|d| d.0 == a) || phis_a.contains(&v) {
-            return Err(SHAPE);
+    for c in [vertices, primitives] {
+        if let Count::Value(v) = c {
+            if def.get(&v).is_some_and(|d| d.0 == a) || phis_a.contains(&v) {
+                return Err(SHAPE);
+            }
         }
     }
     let order = crate::ir::reverse_postorder(&p.blocks);
@@ -255,6 +352,42 @@ pub(super) fn dominates_all(succ: &[Vec<usize>], entry: usize, dom: usize, block
         }
     }
     blocks.iter().all(|&b| b == dom || !seen.get(b).copied().unwrap_or(false))
+}
+
+/// Whether `prim_export_blocks` post-dominates `start_block` in `p`: every path
+/// from `start_block` to any `Exit::End` or `Exit::Indirect` must pass through
+/// at least one block in `prim_export_blocks`.
+///
+/// When `prim_export_blocks` contains only blocks where every lane of the group
+/// unconditionally executes a `Target::Primitive` export (`emitIndices`), and
+/// `max_primitives <= threads`, every lane `flat < p` is guaranteed to write
+/// its own primitive index before exiting, so `mesh_pre_cull` is redundant.
+pub(super) fn can_skip_pre_cull(
+    p: &Program,
+    start_block: usize,
+    prim_export_blocks: &HashSet<usize>,
+) -> bool {
+    if prim_export_blocks.is_empty() || start_block >= p.blocks.len() {
+        return false;
+    }
+    let mut seen = vec![false; p.blocks.len()];
+    let mut stack = vec![start_block];
+    seen[start_block] = true;
+    while let Some(b) = stack.pop() {
+        if prim_export_blocks.contains(&b) {
+            continue;
+        }
+        if matches!(p.blocks[b].exit, Exit::End | Exit::Indirect) {
+            return false;
+        }
+        for s in p.blocks[b].exit.successors() {
+            if !seen[s] {
+                seen[s] = true;
+                stack.push(s);
+            }
+        }
+    }
+    true
 }
 
 /// What verify compares between the live (maxima) lowering and the exact
@@ -338,7 +471,90 @@ pub fn summary() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MeshExact, parse};
+    use super::{Count, MeshExact, can_skip_pre_cull, parse, parse_mesh_opt, plan, with_mesh_opt};
+    use crate::gfx10::{Encoding, Fields, Instruction, Operand};
+    use crate::ir::{Block, Exit, Inst, M0, Program, Reg, Value};
+    use std::collections::HashSet;
+
+    fn make_inst(
+        encoding: Encoding,
+        opcode: u16,
+        fields: Fields,
+        reads: Vec<(Reg, Value)>,
+        writes: Vec<(Reg, Value)>,
+    ) -> Inst {
+        Inst {
+            machine: Instruction { offset: 0, words: Default::default(), encoding, opcode },
+            fields,
+            reads,
+            writes,
+        }
+    }
+
+    fn sop2(opcode: u16, s0: Operand, s1: Operand, reads: Vec<(Reg, Value)>, w: (Reg, Value)) -> Inst {
+        make_inst(
+            Encoding::Sop2,
+            opcode,
+            Fields::Sop { dst: None, src: vec![s0, s1], imm: None },
+            reads,
+            vec![w],
+        )
+    }
+
+    fn sop1(opcode: u16, s0: Operand, reads: Vec<(Reg, Value)>, w: (Reg, Value)) -> Inst {
+        make_inst(
+            Encoding::Sop1,
+            opcode,
+            Fields::Sop { dst: None, src: vec![s0], imm: None },
+            reads,
+            vec![w],
+        )
+    }
+
+    fn sendmsg_alloc(m0_val: Value) -> Inst {
+        // SOPP opcode 16 = s_sendmsg; imm 9 = GS_ALLOC_REQ
+        make_inst(
+            Encoding::Sopp,
+            16,
+            Fields::Sopp { imm: 9 },
+            vec![(Reg::S(M0), m0_val)],
+            vec![],
+        )
+    }
+
+    fn mesh_program(entry_insts: Vec<Inst>, req_insts: Vec<Inst>) -> Program {
+        Program {
+            wave64: true,
+            vgprs: 16,
+            inputs: vec![(Reg::S(0), Value(1)), (Reg::S(1), Value(2))],
+            blocks: vec![
+                // Block 0 (D): computes counts, branches to request block 1 or merge block 2
+                Block {
+                    offset: 0,
+                    preds: vec![],
+                    phis: vec![],
+                    insts: entry_insts,
+                    exit: Exit::Branch { taken: 1, not_taken: 2 },
+                },
+                // Block 1 (A): s_sendmsg(9)
+                Block {
+                    offset: 16,
+                    preds: vec![0],
+                    phis: vec![],
+                    insts: req_insts,
+                    exit: Exit::Jump(2),
+                },
+                // Block 2: exports + end
+                Block {
+                    offset: 32,
+                    preds: vec![0, 1],
+                    phis: vec![],
+                    insts: vec![],
+                    exit: Exit::End,
+                },
+            ],
+        }
+    }
 
     #[test]
     fn the_switch_parses_with_live_default() {
@@ -351,5 +567,92 @@ mod tests {
         let (mode, unknown) = parse(Some("yes"));
         assert_eq!(mode, MeshExact::Off);
         assert_eq!(unknown.as_deref(), Some("yes"));
+    }
+
+    #[test]
+    fn mesh_opt_defaults_off_and_parses_truthy_values() {
+        assert!(!parse_mesh_opt(None));
+        assert!(!parse_mesh_opt(Some("")));
+        assert!(!parse_mesh_opt(Some("0")));
+        assert!(!parse_mesh_opt(Some("off")));
+        assert!(parse_mesh_opt(Some("1")));
+        assert!(parse_mesh_opt(Some(" ON ")));
+        assert!(parse_mesh_opt(Some("true")));
+    }
+
+    #[test]
+    fn can_skip_pre_cull_requires_post_dominance() {
+        let p = mesh_program(vec![], vec![]);
+        // Empty set -> never skip
+        assert!(!can_skip_pre_cull(&p, 0, &HashSet::new()));
+        // Block 2 is the unique exit -> post-dominates 0 and 1
+        let mut s = HashSet::new();
+        s.insert(2);
+        assert!(can_skip_pre_cull(&p, 0, &s));
+        assert!(can_skip_pre_cull(&p, 1, &s));
+        // Block 1 only is on one side of the branch -> does NOT post-dominate 0
+        let mut s_only_1 = HashSet::new();
+        s_only_1.insert(1);
+        assert!(!can_skip_pre_cull(&p, 0, &s_only_1));
+    }
+
+    #[test]
+    fn widened_m0_patterns_gated_by_mesh_opt() {
+        let exports = HashSet::from([2]);
+        // SOP2 opcodes (GFX10): 0 = s_add_u32, 30 = s_lshl_b32, 46 = s_mul_i32, 16 = s_or_b32
+        // SOP1 opcode (GFX10): 3 = s_mov_b32
+        let s0 = Operand::Scalar { code: 0, dwords: 1 };
+        let s1 = Operand::Scalar { code: 1, dwords: 1 };
+        let s2 = Operand::Scalar { code: 2, dwords: 1 };
+
+        // 1. s_add_u32(v, s_lshl_b32(p, 12))
+        let p_add = mesh_program(
+            vec![
+                sop2(30, s1, Operand::Const(140), vec![(Reg::S(1), Value(2))], (Reg::S(2), Value(3))),
+                sop2(0, s0, s2, vec![(Reg::S(0), Value(1)), (Reg::S(2), Value(3))], (Reg::S(M0), Value(4))),
+            ],
+            vec![sendmsg_alloc(Value(4))],
+        );
+        assert_eq!(with_mesh_opt(false, || plan(&p_add, &exports, 9)), Err("m0 shape"));
+        let pl = with_mesh_opt(true, || plan(&p_add, &exports, 9)).expect("s_add_u32 plan");
+        assert_eq!(pl.block, 0);
+        assert_eq!(pl.vertices, Count::Value(Value(1)));
+        assert_eq!(pl.primitives, Count::Value(Value(2)));
+
+        // 2. s_or_b32(v, s_mul_i32(p, 4096))
+        let p_mul = mesh_program(
+            vec![
+                sop2(0x26, s1, Operand::Literal(4096), vec![(Reg::S(1), Value(2))], (Reg::S(2), Value(3))),
+                sop2(16, s0, s2, vec![(Reg::S(0), Value(1)), (Reg::S(2), Value(3))], (Reg::S(M0), Value(4))),
+            ],
+            vec![sendmsg_alloc(Value(4))],
+        );
+        assert_eq!(with_mesh_opt(false, || plan(&p_mul, &exports, 9)), Err("m0 shape"));
+        let pl = with_mesh_opt(true, || plan(&p_mul, &exports, 9)).expect("s_mul_i32 plan");
+        assert_eq!(pl.vertices, Count::Value(Value(1)));
+        assert_eq!(pl.primitives, Count::Value(Value(2)));
+
+        // 3. s_or_b32(Const(64), s_lshl_b32(p, 12))
+        let p_const_v = mesh_program(
+            vec![
+                sop2(30, s1, Operand::Const(140), vec![(Reg::S(1), Value(2))], (Reg::S(2), Value(3))),
+                sop2(16, Operand::Const(192), s2, vec![(Reg::S(2), Value(3))], (Reg::S(M0), Value(4))),
+            ],
+            vec![sendmsg_alloc(Value(4))],
+        );
+        assert_eq!(with_mesh_opt(false, || plan(&p_const_v, &exports, 9)), Err("m0 shape"));
+        let pl = with_mesh_opt(true, || plan(&p_const_v, &exports, 9)).expect("const-v plan");
+        assert_eq!(pl.vertices, Count::Const(64));
+        assert_eq!(pl.primitives, Count::Value(Value(2)));
+
+        // 4. s_mov_b32 m0, Literal(48 | (32 << 12))
+        let p_const_both = mesh_program(
+            vec![sop1(3, Operand::Literal(48 | (32 << 12)), vec![], (Reg::S(M0), Value(4)))],
+            vec![sendmsg_alloc(Value(4))],
+        );
+        assert_eq!(with_mesh_opt(false, || plan(&p_const_both, &exports, 9)), Err("m0 shape"));
+        let pl = with_mesh_opt(true, || plan(&p_const_both, &exports, 9)).expect("const-both plan");
+        assert_eq!(pl.vertices, Count::Const(48));
+        assert_eq!(pl.primitives, Count::Const(32));
     }
 }

@@ -9,7 +9,10 @@ its own translated shader for these hashes instead.
 - `b7a81f5b96f4ca93` PBR meshlet shader (removed with the others in the user test that cleared the bug; not shown to be faulty)
 
 Known bug (foliage_mesh_common.hlsli and a6a6702e): in packed meshlet groups (`packShift != 0`) the
-meshlet is chosen from the vertex-side index `subV`, but the triangle side indexes that meshlet's
-triangle list with `localP`/`subP`, and strides use each meshlet's own counts instead of the pack
-counts. Triangles then join vertices of the wrong meshlet. Fix that, verify against the translated
-shader (LARP_SHADER_SAVE) at the gas station with plants, and only then move a file back to `../replace/`.
+meshlet was previously chosen from the vertex-side index `subV`, while the triangle side indexed that
+meshlet's triangle list with `localP`/`subP`, and strides used each meshlet's own counts instead of
+the pack counts (`packV`/`packP`). That bug has been fixed in both `foliage_mesh_common.hlsli` and
+`a6a6702e5c2a8ba9.mesh.hlsl` (using `packV`/`packP` strides, separate primitive-side meshlet lookup
+for `primMeshletSlot = baseMeshlet + subP`, and bounds checks `localP < primMPrimCount` and
+`localV < mVertCount`). Keep these files here until verified against the translated shader
+(`LARP_SHADER_SAVE`) at the gas station with plants, then move them back to `../replace/`.
