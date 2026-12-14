@@ -16666,6 +16666,13 @@ impl Host {
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn uav_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+        self.uav_buffer_budgeted(pool, size, None)
+    }
+
+    /// [`Host::uav_buffer`] with an optional backing-byte cap reserved through
+    /// `crate::pieces::rebar::reserve_uav_backing`.
+    #[track_caller]
+    pub(crate) fn uav_buffer_budgeted(&self, pool: Pool, size: u64, limit: Option<u64>) -> Option<ID3D12Resource> {
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
@@ -16687,17 +16694,37 @@ impl Host {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
+        let budget = if let Some(limit) = limit {
+            // SAFETY: query for the exact descriptor used below on this device.
+            let bytes = unsafe { self.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes };
+            if bytes == u64::MAX || bytes < size {
+                return None;
+            }
+            Some(crate::pieces::rebar::reserve_uav_backing(bytes, limit)?)
+        } else {
+            None
+        };
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a device-local buffer.
         let made = unsafe {
-            self.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut buffer,
-            )
+            self.device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                )
+                .and_then(|()| {
+                    if let Some(tag) = &budget {
+                        let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                        const BUDGET_KEY: windows::core::GUID =
+                            windows::core::GUID::from_u128(0x7c9b_2041_8f3e_4a2d_a512_9e4c_61b8_d307);
+                        b.SetPrivateDataInterface(&BUDGET_KEY, tag)?;
+                    }
+                    Ok(())
+                })
         };
         match made {
             Ok(()) => buffer.inspect(|b| {
