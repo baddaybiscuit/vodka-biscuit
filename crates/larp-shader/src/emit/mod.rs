@@ -137,8 +137,10 @@ pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enab
 pub use lower::{host_is_rdna2, set_host_rdna2};
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, INLINE_SHIFT_BIT, INLINE_SHIFT_SLOT_MASK, MEMORY_FAULTS, MEMORY_PAGES,
+    ROOT_CBV_SPACE, SAMPLER_SPACE, SHIFT_STRUCTURE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
+    pack_inline_shift,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -1646,6 +1648,67 @@ fn corner_index_mask() -> u32 {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static NATIVE_BOUNDS_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static INLINE_SHIFTS_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `VODKA_NATIVE_BOUNDS=1` is enabled (default off): on native Windows
+/// D3D12, skip injecting the vkd3d-proton `umin(off, 0x7fff_ffc0)` /
+/// `0x07ff_ffff` buffer-offset clamp in [`shader::Shader::op`]. Included in
+/// [`crate::SWITCHES`].
+#[inline]
+pub fn native_bounds() -> bool {
+    #[cfg(test)]
+    if let Some(v) = NATIVE_BOUNDS_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VODKA_NATIVE_BOUNDS").is_some_and(|v| v == "1"))
+}
+
+/// Whether `VODKA_INLINE_SHIFTS=1` is enabled (default off): pack the 2-bit
+/// `(shift >> 2)` raw view shift (`shift ∈ {0, 4, 8, 12}`) into bits 29..30 of
+/// non-heap [`SLOT_TABLES`] (`t252`) words and extract it directly in the
+/// shader instead of loading from [`SLOT_SHIFTS`] (`t253`). Included in
+/// [`crate::SWITCHES`].
+#[inline]
+pub fn inline_shifts() -> bool {
+    #[cfg(test)]
+    if let Some(v) = INLINE_SHIFTS_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VODKA_INLINE_SHIFTS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+pub(crate) fn with_native_bounds<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = NATIVE_BOUNDS_OVERRIDE.with(|c| c.replace(Some(on)));
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            NATIVE_BOUNDS_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _guard = Guard(prev);
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn with_inline_shifts<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = INLINE_SHIFTS_OVERRIDE.with(|c| c.replace(Some(on)));
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            INLINE_SHIFTS_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _guard = Guard(prev);
+    f()
+}
+
 /// A console wave64 compute program for a host of 32-lane waves, exact and without a group
 /// barrier in its body: the program as the console runs it, each host thread running two
 /// console lanes.
@@ -2233,5 +2296,48 @@ mod paired_retry_tests {
         }));
         let result = paired_or_refused(Ok(host_shader()), paired, 0x1234, false);
         assert!(matches!(result, Ok(shader) if shader.stage == HwStage::Cs));
+    }
+
+    #[test]
+    fn pack_inline_shift_round_trips_all_valid_shifts_and_ignores_structure() {
+        assert!(crate::SWITCHES.contains(&"VODKA_INLINE_SHIFTS"));
+        assert!(crate::SWITCHES.contains(&"VODKA_NATIVE_BOUNDS"));
+        assert!(!inline_shifts(), "VODKA_INLINE_SHIFTS must default off");
+        assert!(!native_bounds(), "VODKA_NATIVE_BOUNDS must default off");
+        with_inline_shifts(true, || assert!(inline_shifts()));
+        for slot in [0u32, 1, 42, 999_999, INLINE_SHIFT_SLOT_MASK] {
+            for shift in [0u32, 4, 8, 12] {
+                let word = pack_inline_shift(slot, shift);
+                assert_eq!(word & BYTES_IN_HEAP, 0, "must never set BYTES_IN_HEAP");
+                assert_eq!(word & INLINE_SHIFT_SLOT_MASK, slot);
+                assert_eq!((word >> (INLINE_SHIFT_BIT - 2)) & 12, shift);
+                if shift == 0 {
+                    assert_eq!(word, slot, "zero shift must be bit-identical");
+                }
+            }
+            let rt_word = pack_inline_shift(slot, SHIFT_STRUCTURE);
+            assert_eq!(rt_word, slot, "SHIFT_STRUCTURE must leave bits 29..30 zero");
+        }
+    }
+
+    #[test]
+    fn native_bounds_toggles_raw_buffer_load_offset_clamp() {
+        let has_clamp = |on: bool| {
+            with_native_bounds(on, || {
+                let mut s = shader::Shader::new(false);
+                let b = s.entry;
+                let h = s.root_srv_handle(SLOT_TABLES);
+                let off = s.m.i32(64);
+                let iu = s.m.undef(s.t.i32);
+                let mask = s.m.i8(1);
+                let align = s.m.i32(4);
+                let ret = s.m.named_struct("dx.types.ResRet.i32", vec![s.t.i32; 5]);
+                let _ = s.op(b, "rawBufferLoad.i32", bitcode::Attr::ReadOnly, ret, 139, &[h, off, iu, mask, align]);
+                let last = s.m.i32(0x7fff_ffc0);
+                s.m.existing_dx_op("binary.i32", s.t.i32, s.t.i32, &[off, last]).is_some()
+            })
+        };
+        assert!(has_clamp(false), "default off must emit umin offset clamp");
+        assert!(!has_clamp(true), "VODKA_NATIVE_BOUNDS=1 must omit umin offset clamp");
     }
 }

@@ -10616,6 +10616,10 @@ impl<'a> Lower<'a> {
         }
         if props != (11, 0) {
             self.note_slot(src);
+            if super::inline_shifts() && self.through_tables(src, false) {
+                let mask = self.s.m.i32(super::shader::INLINE_SHIFT_SLOT_MASK);
+                return self.s.m.bin(self.cur, Bin::And, index, mask);
+            }
             return index;
         }
         if self.through_tables(src, false) { self.in_heap(index).1 } else { index }
@@ -10690,7 +10694,13 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.i32(0);
         let in_heap = self.s.m.cmp(c, pred::SLT, entry, zero);
         let heap_view = self.s.m.i32(super::shader::heap_view_slot());
-        let slot = self.s.m.select(c, in_heap, heap_view, entry);
+        let raw_slot = if super::inline_shifts() {
+            let mask = self.s.m.i32(super::shader::INLINE_SHIFT_SLOT_MASK);
+            self.s.m.bin(c, Bin::And, entry, mask)
+        } else {
+            entry
+        };
+        let slot = self.s.m.select(c, in_heap, heap_view, raw_slot);
         // (The shift drops the flag: offsets are below 2^32 bytes.)
         let four = self.s.m.i32(4);
         let offset = self.s.m.bin(c, Bin::Shl, entry, four);
@@ -11055,7 +11065,23 @@ impl<'a> Lower<'a> {
             return self.shift_at(index);
         }
         let (in_heap, _, offset) = self.in_heap(index);
-        let shift = self.shift_at(index);
+        let shift = if super::inline_shifts() && self.through_tables(src, true) {
+            let c = self.cur;
+            // Bits 29..30 hold (shift >> 2) for shift in {0, 4, 8, 12}:
+            // (index >> 27) & 12 == ((index >> 29) & 3) << 2.
+            let s27 = self.s.m.i32(super::shader::INLINE_SHIFT_BIT - 2);
+            let shifted = self.s.m.bin(c, Bin::LShr, index, s27);
+            let twelve = self.s.m.i32(12);
+            self.s.m.bin(c, Bin::And, shifted, twelve)
+        } else {
+            let slot = if super::inline_shifts() {
+                let mask = self.s.m.i32(super::shader::INLINE_SHIFT_SLOT_MASK);
+                self.s.m.bin(self.cur, Bin::And, index, mask)
+            } else {
+                index
+            };
+            self.shift_at(slot)
+        };
         self.s.m.select(self.cur, in_heap, offset, shift)
     }
 

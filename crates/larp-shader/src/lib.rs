@@ -143,4 +143,6 @@ pub const SWITCHES: &[&str] = &[
     "LARP_PLAIN_INTS",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "VODKA_INLINE_SHIFTS",
+    "VODKA_NATIVE_BOUNDS",
 ];
