@@ -8805,8 +8805,10 @@ impl Host {
             .collect();
         if !textures.is_empty() {
             // These textures may be named by views in heaps, which are
-            // not tracked per flight.
-            self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
+            // not tracked per flight; only unready (never-drained) textures
+            // are provably unaliased by active compute work.
+            let aliased = prune_tex_cross_queue() && textures.iter().any(|(h, _)| h.ready());
+            self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| aliased);
             let read = crate::texevents::shader_read();
             let Some((lease, list)) = self.small_list() else {
                 fail(format_args!("no host list for the texture events' uploads"));
@@ -8942,7 +8944,13 @@ impl Host {
             }
         }
         let ahead = coalesce.is_none();
-        self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
+        let aliased = prune_tex_cross_queue()
+            && ops.iter().any(|op| match op {
+                Op::Upload { into, .. } | Op::GpuUpload { into, .. } => into.ready(),
+                Op::Copy { from, into, .. } => from.ready() || into.ready(),
+                Op::Shows { .. } => false,
+            });
+        self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| aliased);
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
@@ -10832,7 +10840,7 @@ impl Host {
     fn graphics_send(&self, kind: usize, touches: impl Fn(&Touch) -> bool) {
         self.sends_made.store(true, Ordering::Relaxed);
         let prune = prune_cross_queue_waits();
-        let tracked = graphics_send_kind_tracked(kind);
+        let tracked = graphics_send_kind_tracked_with(kind, prune_tex_cross_queue());
         let decided = self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
             graphics_send_target(flights, waited, prune, tracked, &touches)
         });
@@ -19301,12 +19309,37 @@ fn prune_cross_queue_waits() -> bool {
     })
 }
 
+fn parse_prune_tex_cross_queue(val: Option<&str>) -> bool {
+    val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Default-off opt-in (`VODKA_PRUNE_TEX_CROSS_QUEUE=1`, composes with
+/// `VODKA_PRUNE_CROSS_QUEUE_WAITS=1`) to prune unneeded cross-queue waits
+/// for event-texture (`SEND_EVENT_TEXTURES`) and mip (`SEND_MIP_HANDLES`)
+/// uploads when all destination/source textures are unready (never drained)
+/// and therefore cannot alias active compute work.
+fn prune_tex_cross_queue() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_prune_tex_cross_queue(std::env::var("VODKA_PRUNE_TEX_CROSS_QUEUE").ok().as_deref()))
+}
+
 /// Whether `kind` supplies a per-resource `touches` predicate to
-/// [`Host::graphics_send`]. Untracked kinds (`SEND_TILES`, `SEND_EVENT_TEXTURES`,
-/// `SEND_MIP_HANDLES`, `SEND_COPIES` via `graphics_send`) always keep their
-/// conservative cross-queue wait.
-fn graphics_send_kind_tracked(kind: usize) -> bool {
+/// [`Host::graphics_send`]. Untracked kinds (`SEND_TILES`, `SEND_COPIES`
+/// via `graphics_send`, and `SEND_EVENT_TEXTURES` / `SEND_MIP_HANDLES`
+/// unless `prune_tex` is enabled) always keep their conservative
+/// cross-queue wait.
+fn graphics_send_kind_tracked_with(kind: usize, prune_tex: bool) -> bool {
     matches!(kind, crate::queues::SEND_READBACK | crate::queues::SEND_OBJECT_TEXTURES)
+        || (prune_tex
+            && matches!(
+                kind,
+                crate::queues::SEND_EVENT_TEXTURES | crate::queues::SEND_MIP_HANDLES
+            ))
+}
+
+#[cfg(test)]
+fn graphics_send_kind_tracked(kind: usize) -> bool {
+    graphics_send_kind_tracked_with(kind, false)
 }
 
 /// Choose the compute fence value (and whether it was explicitly named) that
@@ -19393,6 +19426,41 @@ mod cross_queue_prune_tests {
         assert!(!graphics_send_kind_tracked(crate::queues::SEND_EVENT_TEXTURES));
         assert!(!graphics_send_kind_tracked(crate::queues::SEND_MIP_HANDLES));
         assert!(!graphics_send_kind_tracked(crate::queues::SEND_COPIES));
+    }
+
+    #[test]
+    fn prune_tex_cross_queue_gating_and_safety() {
+        assert!(!parse_prune_tex_cross_queue(None));
+        assert!(!parse_prune_tex_cross_queue(Some("0")));
+        assert!(!parse_prune_tex_cross_queue(Some("false")));
+        assert!(parse_prune_tex_cross_queue(Some("1")));
+        assert!(parse_prune_tex_cross_queue(Some("true")));
+        assert!(parse_prune_tex_cross_queue(Some("ON")));
+
+        // With VODKA_PRUNE_TEX_CROSS_QUEUE=1, event-texture and mip uploads become tracked,
+        // while tiles and relay copies stay conservative.
+        assert!(graphics_send_kind_tracked_with(crate::queues::SEND_EVENT_TEXTURES, true));
+        assert!(graphics_send_kind_tracked_with(crate::queues::SEND_MIP_HANDLES, true));
+        assert!(!graphics_send_kind_tracked_with(crate::queues::SEND_TILES, true));
+        assert!(!graphics_send_kind_tracked_with(crate::queues::SEND_COPIES, true));
+
+        let t1 = Touch::default();
+        let t2 = Touch::default();
+        let flights = [(10, Some(&t1)), (20, Some(&t2))];
+
+        // Composes with VODKA_PRUNE_CROSS_QUEUE_WAITS=1: if prune=false, still waits conservatively.
+        let tracked_event = graphics_send_kind_tracked_with(crate::queues::SEND_EVENT_TEXTURES, true);
+        assert_eq!(graphics_send_target(&flights, 5, false, tracked_event, |_| false), Some((20, false)));
+
+        // Both enabled + provably unaliased (all unready -> aliased=false): prunes wait on known flights.
+        assert_eq!(graphics_send_target(&flights, 5, true, tracked_event, |_| false), None);
+
+        // Both enabled + any ready/aliased texture (aliased=true): preserves wait on newest live flight.
+        assert_eq!(graphics_send_target(&flights, 5, true, tracked_event, |_| true), Some((20, true)));
+
+        // Both enabled + unknown Touch (None) flight: preserves wait even when aliased=false.
+        let unknown_flights = [(10, Some(&t1)), (20, None)];
+        assert_eq!(graphics_send_target(&unknown_flights, 5, true, tracked_event, |_| false), Some((20, true)));
     }
 }
 

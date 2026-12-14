@@ -24,19 +24,46 @@ const OFF: u8 = 0;
 const REPORT: u8 = 1;
 const LIVE: u8 = 2;
 
+fn parse_env_bool(val: Option<&str>) -> bool {
+    val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Default-off opt-in (`VODKA_SENDPREP_SPLIT_LOW=1`) for low-threshold early
+/// multi-list splitting: lowers the default `min_weight` to 16 (when
+/// `LARP_SEND_AS_PREPARED_MIN_WEIGHT` is unset) and targets ~25% of batch
+/// weight for the first cut so the GPU starts sooner while the CPU prepares
+/// the remaining lists.
+fn split_low() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_env_bool(std::env::var("VODKA_SENDPREP_SPLIT_LOW").ok().as_deref()))
+}
+
+fn resolve_min_weight(env_val: Option<&str>, logical_threads: usize, low: bool) -> u64 {
+    env_val
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or_else(|| {
+            if low {
+                16
+            } else if logical_threads <= 12 {
+                512
+            } else {
+                256
+            }
+        })
+}
+
 /// A call below this weight (steps and 64 KiB units of bytes) is not split.
 /// Defaults to 512 on <=12T CPUs to avoid over-splitting into 6-8 submits/frame
-/// while CPU-bound, and 256 on larger CPUs (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`).
+/// while CPU-bound, and 256 on larger CPUs (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`),
+/// or 16 when `VODKA_SENDPREP_SPLIT_LOW=1` is set.
 fn min_weight() -> u64 {
     static MIN: OnceLock<u64> = OnceLock::new();
     *MIN.get_or_init(|| {
-        std::env::var("LARP_SEND_AS_PREPARED_MIN_WEIGHT")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or_else(|| {
-                let logical = crate::host::effective_frame_threads();
-                if logical <= 12 { 512 } else { 256 }
-            })
+        resolve_min_weight(
+            std::env::var("LARP_SEND_AS_PREPARED_MIN_WEIGHT").ok().as_deref(),
+            crate::host::effective_frame_threads(),
+            split_low(),
+        )
     })
 }
 
@@ -58,6 +85,7 @@ fn mode() -> u8 {
                 mode = name(m),
                 parts = parts(),
                 min_weight = min_weight(),
+                split_low = split_low(),
                 "send as prepared: {}",
                 if m == REPORT {
                     "groups planned and timed, behaviour unchanged"
@@ -375,7 +403,7 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
     }).collect();
     // Check at the last planning step under host.submitted, after releasing
     // line and every deferred lock. Never hold the registry across submit.
-    let cuts = cut_bounds_with(&sums, parts(), threshold, || {
+    let cuts = cut_bounds_with_mode(&sums, parts(), threshold, split_low(), || {
         crate::copyback::buffers::will_copy(&textures)
     });
     Plan { cuts, hosts: counts, summaries: sums }
@@ -390,10 +418,29 @@ fn cut_bounds(sums: &[Summary], groups: usize) -> Vec<usize> {
     }
 }
 
+#[cfg(test)]
 fn cut_bounds_with(
     sums: &[Summary],
     groups: usize,
     threshold: u64,
+    will_copy: impl FnOnce() -> bool,
+) -> Cuts {
+    cut_bounds_with_mode(sums, groups, threshold, false, will_copy)
+}
+
+fn cut_target(total: u64, remaining: usize, first_cut: bool, low: bool) -> u64 {
+    if low && first_cut {
+        (total >> 2).max(1)
+    } else {
+        total >> remaining
+    }
+}
+
+fn cut_bounds_with_mode(
+    sums: &[Summary],
+    groups: usize,
+    threshold: u64,
+    low: bool,
     will_copy: impl FnOnce() -> bool,
 ) -> Cuts {
     let n = sums.len();
@@ -403,7 +450,8 @@ fn cut_bounds_with(
         return Cuts::Fallback;
     }
     // The remaining cut count is also the shift for the next target:
-    // one quarter then one half for three groups, just half for two.
+    // one quarter then one half for three groups, just half for two
+    // (or one quarter first when `VODKA_SENDPREP_SPLIT_LOW=1`).
     let mut remaining = groups - 1;
     let mut bounds = Vec::with_capacity(groups + 1);
     bounds.push(0);
@@ -416,7 +464,8 @@ fn cut_bounds_with(
         if remaining == 0 {
             break;
         }
-        if weight < total >> remaining {
+        let first_cut = bounds.len() == 1;
+        if weight < cut_target(total, remaining, first_cut, low) {
             continue;
         }
         prefix.take(&sums[covered..j]);
@@ -424,6 +473,9 @@ fn cut_bounds_with(
         match rest_reason(&prefix, &sums[j..]) {
             None => {
                 bounds.push(j);
+                if low && first_cut {
+                    remaining -= 1;
+                }
                 while remaining != 0 && weight >= total >> remaining {
                     remaining -= 1;
                 }
@@ -837,6 +889,53 @@ mod tests {
         }
         let read = Summary { reads: vec![(1, 35, 45, K_REFRESH), (0, 40, 50, K_HOST)], ..Summary::default() };
         assert_eq!(rest_reason(&prefix, &[read]), None);
+    }
+
+    #[test]
+    fn split_low_env_parsing_and_min_weight_resolution() {
+        assert!(!parse_env_bool(None));
+        assert!(!parse_env_bool(Some("0")));
+        assert!(!parse_env_bool(Some("false")));
+        assert!(parse_env_bool(Some("1")));
+        assert!(parse_env_bool(Some("true")));
+        assert!(parse_env_bool(Some("YES")));
+
+        // Default off: 512 on <=12T, 256 on >12T.
+        assert_eq!(resolve_min_weight(None, 12, false), 512);
+        assert_eq!(resolve_min_weight(None, 16, false), 256);
+        // Opt-in VODKA_SENDPREP_SPLIT_LOW=1 lowers default min_weight to 16.
+        assert_eq!(resolve_min_weight(None, 12, true), 16);
+        assert_eq!(resolve_min_weight(None, 16, true), 16);
+        // Explicit LARP_SEND_AS_PREPARED_MIN_WEIGHT always wins.
+        assert_eq!(resolve_min_weight(Some("64"), 12, true), 64);
+        assert_eq!(resolve_min_weight(Some("128"), 16, false), 128);
+    }
+
+    #[test]
+    fn split_low_cuts_early_at_quarter_weight_with_two_parts() {
+        let lists = [4, 4, 4, 4].map(|weight| Summary { weight, ..Summary::default() });
+        // Normal mode with 2 parts cuts at 50% (index 2).
+        assert_eq!(cut_bounds_with_mode(&lists, 2, 16, false, || false), Cuts::Split(vec![0, 2, 4]));
+        // Low-threshold mode with 2 parts cuts early at 25% (index 1).
+        assert_eq!(cut_bounds_with_mode(&lists, 2, 16, true, || false), Cuts::Split(vec![0, 1, 4]));
+        // With 3 parts, low-threshold mode still cuts at 25% then 50%.
+        assert_eq!(cut_bounds_with_mode(&lists, 3, 16, true, || false), Cuts::Split(vec![0, 1, 2, 4]));
+        // Below min_weight=16 still falls back without splitting.
+        let small = [3, 4, 4, 4].map(|weight| Summary { weight, ..Summary::default() });
+        assert_eq!(cut_bounds_with_mode(&small, 2, 16, true, || unreachable!()), Cuts::Fallback);
+    }
+
+    #[test]
+    fn split_low_preserves_dependency_and_readback_safety() {
+        let mut lists = [4, 4, 4, 4].map(|weight| Summary { weight, ..Summary::default() });
+        // Readback veto still retains whole submission.
+        assert_eq!(cut_bounds_with_mode(&lists, 2, 16, true, || true), Cuts::Whole);
+        // Setup sync / run in the second list blocks the 25% cut and defers to 50%.
+        lists[1].run = true;
+        assert_eq!(cut_bounds_with_mode(&lists, 2, 16, true, || false), Cuts::Split(vec![0, 2, 4]));
+        // Setup sync / run in the last list blocks all cuts.
+        lists[3].run = true;
+        assert_eq!(cut_bounds_with_mode(&lists, 2, 16, true, || unreachable!()), Cuts::Fallback);
     }
 }
 
