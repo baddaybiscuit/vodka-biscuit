@@ -3031,29 +3031,30 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
-/// Keep the traversal preference consistent between sizing, builds and updates.
-/// Default promotes TLAS (`top`) only: forcing `PREFER_FAST_TRACE` on static BLASes
-/// inflates their size by ~1.47x on NVIDIA, causing BLAS copies into the title's fixed
-/// pool slots to be refused and leaving holes in RT shadows (issue #66). Set
-/// `LARP_RT_FAST_TRACE=all` to opt back into BLAS promotion or `0`/`off` to disable.
-fn fast_trace_flags(top: bool, flags: u32) -> u32 {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Mode {
-        Off,
-        TlasOnly,
-        All,
-    }
-    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
-    let mode = *MODE.get_or_init(|| match std::env::var("LARP_RT_FAST_TRACE").ok().as_deref().map(str::trim) {
-        Some("0" | "off") => Mode::Off,
-        Some("all" | "blas") => Mode::All,
-        _ => Mode::TlasOnly,
-    });
+/// Opt-in (`VODKA_RTAS_OPT=1`, default off):
+/// 1. Keeps the title's `PREFER_FAST_BUILD` on TLAS builds instead of forcing
+///    `PREFER_FAST_TRACE` (unless `LARP_RT_FAST_TRACE` is explicitly set).
+/// 2. Avoids an unnecessary level-change UAV barrier on `TLAS -> BLAS` in
+///    `BuildBatch` (BLAS builds never read a TLAS; only `BLAS -> TLAS` needs
+///    the level barrier).
+fn rtas_opt_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VODKA_RTAS_OPT").is_some_and(|v| v == "1"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastTraceMode {
+    Off,
+    Default,
+    All,
+}
+
+fn fast_trace_flags_with(top: bool, flags: u32, mode: FastTraceMode, rtas_opt: bool) -> u32 {
     let allow_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
     let promote = match mode {
-        Mode::Off => false,
-        Mode::TlasOnly => top,
-        Mode::All => top || flags & allow_update == 0,
+        FastTraceMode::Off => false,
+        FastTraceMode::Default => top && !rtas_opt,
+        FastTraceMode::All => top || flags & allow_update == 0,
     };
     if promote {
         let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
@@ -3062,6 +3063,21 @@ fn fast_trace_flags(top: bool, flags: u32) -> u32 {
     } else {
         flags
     }
+}
+
+/// Keep the traversal preference consistent between sizing, builds and updates.
+/// Default promotes TLAS (`top`) only: forcing `PREFER_FAST_TRACE` on static BLASes
+/// inflates their size by ~1.47x on NVIDIA, causing BLAS copies into the title's fixed
+/// pool slots to be refused and leaving holes in RT shadows (issue #66). Set
+/// `LARP_RT_FAST_TRACE=all` to opt back into BLAS promotion or `0`/`off` to disable.
+fn fast_trace_flags(top: bool, flags: u32) -> u32 {
+    static MODE: std::sync::OnceLock<FastTraceMode> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("LARP_RT_FAST_TRACE").ok().as_deref().map(str::trim) {
+        Some("0" | "off") => FastTraceMode::Off,
+        Some("all" | "blas") => FastTraceMode::All,
+        _ => FastTraceMode::Default,
+    });
+    fast_trace_flags_with(top, flags, mode, rtas_opt_on())
 }
 
 /// Adapted from iceboerg00/larp-amd 5414ec2 via VGLALALA/vodka-rdna 6b35050
@@ -4214,10 +4230,13 @@ impl InstanceBatch {
 
 /// Builds at one level can overlap while both results and scratch are
 /// disjoint. Updates in this path read their own destination. A TLAS can
-/// read any mapped BLAS, so changing levels ends the batch.
+/// read any mapped BLAS, so changing levels ends the batch (under
+/// `VODKA_RTAS_OPT=1`, only `BLAS -> TLAS` ends the batch since BLAS builds
+/// never read a TLAS).
 #[derive(Default)]
 struct BuildBatch {
     top: Option<bool>,
+    has_blas: bool,
     results: BTreeMap<u64, u64>,
     scratch: BTreeMap<u64, u64>,
 }
@@ -4225,19 +4244,40 @@ struct BuildBatch {
 impl BuildBatch {
     /// Adds a build and says whether a UAV barrier must precede it.
     fn push(&mut self, top: bool, dest: u64, result_size: u64, scratch: u64, scratch_size: u64) -> bool {
+        self.push_with_opt(top, dest, result_size, scratch, scratch_size, rtas_opt_on())
+    }
+
+    fn push_with_opt(
+        &mut self,
+        top: bool,
+        dest: u64,
+        result_size: u64,
+        scratch: u64,
+        scratch_size: u64,
+        rtas_opt: bool,
+    ) -> bool {
         let dest_end = dest.saturating_add(result_size.max(1));
         let scratch_end = scratch.saturating_add(scratch_size.max(1));
         let overlaps = |ranges: &BTreeMap<u64, u64>, at, end| {
             ranges.range(..end).next_back().is_some_and(|(_, &last_end)| at < last_end)
         };
-        let barrier = self.top.is_some_and(|old| old != top)
+        let level_barrier = if rtas_opt {
+            self.has_blas && top
+        } else {
+            self.top.is_some_and(|old| old != top)
+        };
+        let barrier = level_barrier
             || overlaps(&self.results, dest, dest_end)
             || overlaps(&self.scratch, scratch, scratch_end);
         if barrier {
+            self.has_blas = false;
             self.results.clear();
             self.scratch.clear();
         }
         self.top = Some(top);
+        if !top {
+            self.has_blas = true;
+        }
         self.results.insert(dest, dest_end);
         self.scratch.insert(scratch, scratch_end);
         barrier
@@ -4246,8 +4286,42 @@ impl BuildBatch {
 
 #[cfg(test)]
 mod uav_barrier_tests {
-    use super::{build_barriers, scoped_uav_barriers, uav_barrier, uav_barriers_or_global};
-    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_UAV, ID3D12Resource};
+    use super::{
+        BuildBatch, FastTraceMode, build_barriers, fast_trace_flags_with, rtas_opt_on, scoped_uav_barriers,
+        uav_barrier, uav_barriers_or_global,
+    };
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD,
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE, D3D12_RESOURCE_BARRIER,
+        D3D12_RESOURCE_BARRIER_TYPE_UAV, ID3D12Resource,
+    };
+
+    #[test]
+    fn rtas_opt_default_off_and_enabled_behavior() {
+        if std::env::var_os("VODKA_RTAS_OPT").is_none() {
+            assert!(!rtas_opt_on());
+        }
+        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+
+        // Default off: TLAS is promoted to PREFER_FAST_TRACE.
+        assert_eq!(fast_trace_flags_with(true, fast_build, FastTraceMode::Default, false), fast_trace);
+        // Enabled: TLAS keeps PREFER_FAST_BUILD.
+        assert_eq!(fast_trace_flags_with(true, fast_build, FastTraceMode::Default, true), fast_build);
+        // Explicit LARP_RT_FAST_TRACE=all still promotes TLAS even when rtas_opt is on.
+        assert_eq!(fast_trace_flags_with(true, fast_build, FastTraceMode::All, true), fast_trace);
+
+        // Default off: TLAS -> BLAS triggers a level-change barrier.
+        let mut legacy = BuildBatch::default();
+        assert!(!legacy.push_with_opt(true, 0x1000, 0x100, 0x5000, 0x100, false));
+        assert!(legacy.push_with_opt(false, 0x2000, 0x100, 0x6000, 0x100, false));
+
+        // Enabled: TLAS -> BLAS (disjoint dest/scratch) needs no barrier; BLAS -> TLAS still does.
+        let mut opt = BuildBatch::default();
+        assert!(!opt.push_with_opt(true, 0x1000, 0x100, 0x5000, 0x100, true));
+        assert!(!opt.push_with_opt(false, 0x2000, 0x100, 0x6000, 0x100, true));
+        assert!(opt.push_with_opt(true, 0x3000, 0x100, 0x7000, 0x100, true));
+    }
 
     /// Whether `barrier` is the global UAV barrier (`pResource` null).
     fn is_global(barrier: &D3D12_RESOURCE_BARRIER) -> bool {

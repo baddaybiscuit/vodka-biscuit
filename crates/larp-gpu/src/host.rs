@@ -2639,6 +2639,9 @@ pub(crate) struct HostList {
     /// What the last depth copy made equal when `gpu_work` is
     /// GPU_TWIN_SYNCED. The list holds both sides for the recording.
     synced_twin: Mutex<Option<TwinSync>>,
+    /// Per-list cache of synchronized depth-twin ranges when
+    /// `VODKA_LAZY_DEPTH_TWINS=1` is enabled.
+    lazy_twins: Mutex<LazyTwinCache>,
     /// Title barriers can be replayed on a submission prelude when the
     /// list only records barriers and no depth-twin work or other commands.
     barrier_batches: Mutex<Vec<crate::barriers::Batch>>,
@@ -7854,6 +7857,7 @@ impl Host {
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
                 synced_twin: Mutex::new(None),
+                lazy_twins: Mutex::default(),
                 barrier_batches: Mutex::default(),
                 pending_close: std::sync::atomic::AtomicBool::new(false),
                 dirty: std::sync::atomic::AtomicU16::new(0),
@@ -12427,6 +12431,7 @@ impl HostList {
         let dirty = self.dirty.swap(0, Ordering::Relaxed);
         if dirty & DIRTY_SYNCED_TWIN != 0 {
             *self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.lazy_twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         if dirty & DIRTY_BARRIER_BATCHES != 0 {
             self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -12516,9 +12521,13 @@ impl HostList {
     #[inline(always)]
     pub(crate) fn note_gpu_commands(&self, preserves_twin: impl FnOnce() -> bool) {
         let work = self.gpu_work.load(Ordering::Relaxed);
-        let next = work_after_command(work, preserves_twin);
+        let preserved = preserves_twin();
+        let next = work_after_command(work, || preserved);
         if next != work {
             self.gpu_work.store(next, Ordering::Relaxed);
+        }
+        if lazy_depth_twins_on() && !preserved && self.has_dirty(DIRTY_SYNCED_TWIN) {
+            self.lazy_twins.lock().unwrap_or_else(|e| e.into_inner()).invalidate_uav();
         }
     }
 
@@ -12530,6 +12539,9 @@ impl HostList {
     pub(crate) fn invalidate_twin_contents(&self) {
         if self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED {
             self.gpu_work.store(GPU_COMMANDS, Ordering::Relaxed);
+        }
+        if lazy_depth_twins_on() && self.has_dirty(DIRTY_SYNCED_TWIN) {
+            self.lazy_twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
     }
 
@@ -12689,6 +12701,16 @@ impl HostList {
     /// written where the entry says so.
     pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
         self.mark_dirty(DIRTY_NAMED | DIRTY_ENTRIES);
+        if lazy_depth_twins_on()
+            && written
+            && layout != crate::barriers::LAYOUT_UNORDERED_ACCESS
+            && self.has_dirty(DIRTY_SYNCED_TWIN)
+        {
+            self.lazy_twins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .invalidate_depth(copy.texture.as_raw() as usize);
+        }
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
@@ -12838,11 +12860,18 @@ impl HostList {
             depth.shape(),
             twin.plane.is_some(),
         );
-        if let Some(sync) = sync
-            && self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED
-            && self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|old| old.covers(sync))
-        {
-            return false;
+        let lazy = lazy_depth_twins_on();
+        if let Some(sync) = sync {
+            if lazy {
+                let mut cache = self.lazy_twins.lock().unwrap_or_else(|e| e.into_inner());
+                if cache.skip_copy(sync, colour) {
+                    return false;
+                }
+            } else if self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED
+                && self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|old| old.covers(sync))
+            {
+                return false;
+            }
         }
         self.note_gpu_work();
         self.holds_twin(twin);
@@ -12860,10 +12889,14 @@ impl HostList {
         };
         let copied = record_twin_copy(&self.list, depth, twin, sub, colour);
         self.own_use(&twin.colour, UNORDERED_ACCESS);
-        if copied && sync.is_some() {
+        if copied && let Some(sync_range) = sync {
             self.mark_dirty(DIRTY_SYNCED_TWIN);
-            *self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()) = sync;
-            self.gpu_work.store(GPU_TWIN_SYNCED, Ordering::Relaxed);
+            if lazy {
+                self.lazy_twins.lock().unwrap_or_else(|e| e.into_inner()).record(sync_range, colour);
+            } else {
+                *self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()) = Some(sync_range);
+                self.gpu_work.store(GPU_TWIN_SYNCED, Ordering::Relaxed);
+            }
         }
         true
     }
@@ -17798,6 +17831,65 @@ impl TwinSync {
     }
 }
 
+/// Opt-in (`VODKA_LAZY_DEPTH_TWINS=1`, default off): retain multiple synced
+/// depth-twin ranges per command list and preserve non-UAV ranges across
+/// read-only GPU work until the depth texture is actually written or discarded.
+fn lazy_depth_twins_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VODKA_LAZY_DEPTH_TWINS").is_some_and(|v| v == "1"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LazyTwinEntry {
+    sync: TwinSync,
+    /// True while the twin is in `UNORDERED_ACCESS` and may be written by shaders.
+    in_uav: bool,
+}
+
+#[derive(Default)]
+struct LazyTwinCache {
+    entries: Vec<LazyTwinEntry>,
+}
+
+impl LazyTwinCache {
+    /// Returns `true` if `sync` is already up to date and the copy can be skipped.
+    /// When skipping a `twin_in` (`into_twin == true`), marks the matching entry
+    /// `in_uav = true` so subsequent GPU work will invalidate it.
+    fn skip_copy(&mut self, sync: TwinSync, into_twin: bool) -> bool {
+        for entry in &mut self.entries {
+            if entry.sync.covers(sync) {
+                if into_twin {
+                    entry.in_uav = true;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn record(&mut self, sync: TwinSync, into_twin: bool) {
+        self.entries.retain(|e| !(e.sync.depth == sync.depth && e.sync.colour == sync.colour && sync.covers(e.sync)));
+        self.entries.push(LazyTwinEntry { sync, in_uav: into_twin });
+    }
+
+    /// Invalidates twins currently in `UNORDERED_ACCESS` after a GPU command
+    /// that may have written UAVs. Twins whose depth texture is in a read-only
+    /// layout (`!in_uav`) remain valid.
+    fn invalidate_uav(&mut self) {
+        self.entries.retain(|e| !e.in_uav);
+    }
+
+    /// Invalidates all cached ranges for a depth texture transitioned to a
+    /// writable non-UAV layout (e.g. `DEPTH_STENCIL_WRITE`, `COPY_DEST`).
+    fn invalidate_depth(&mut self, depth: usize) {
+        self.entries.retain(|e| e.sync.depth != depth);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 fn queue_barriers<T>(work: &mut Vec<PreludeWork<T>>, batches: Vec<crate::barriers::Batch>) {
     let mut previous_full = ends_in_full_wait(work);
     let keep = |batch: &crate::barriers::Batch| {
@@ -17927,6 +18019,40 @@ mod group_plan_tests {
         for work in [GPU_EMPTY, GPU_BARRIERS, GPU_COMMANDS] {
             assert_eq!(work_after_command(work, || panic!("no synchronized twin")), GPU_COMMANDS);
         }
+    }
+
+    #[test]
+    fn lazy_depth_twins_default_off_and_cache_invalidation() {
+        // Default off when VODKA_LAZY_DEPTH_TWINS is unset.
+        if std::env::var_os("VODKA_LAZY_DEPTH_TWINS").is_none() {
+            assert!(!lazy_depth_twins_on());
+        }
+        let whole = crate::barriers::WHOLE;
+        let shape = [1, 1, 1];
+        let a = TwinSync::for_copy(10, 20, whole, shape, false).unwrap();
+        let b = TwinSync::for_copy(30, 40, whole, shape, false).unwrap();
+
+        let mut cache = LazyTwinCache::default();
+        // twin_out (into_twin = false) syncs A and leaves it out of UAV.
+        assert!(!cache.skip_copy(a, false));
+        cache.record(a, false);
+        // twin_in (into_twin = true) on B does not evict A.
+        assert!(!cache.skip_copy(b, true));
+        cache.record(b, true);
+
+        // GPU work invalidates B (in_uav) but preserves A (read-only depth).
+        cache.invalidate_uav();
+        assert!(!cache.skip_copy(b, false));
+        // Re-entering UAV for A skips the redundant twin_in copy and marks A in_uav.
+        assert!(cache.skip_copy(a, true));
+        // Subsequent GPU work now invalidates A because A is in_uav.
+        cache.invalidate_uav();
+        assert!(!cache.skip_copy(a, false));
+
+        // Transitioning A to a writable depth layout invalidates A even when !in_uav.
+        cache.record(a, false);
+        cache.invalidate_depth(a.depth);
+        assert!(!cache.skip_copy(a, true));
     }
 
     #[test]
