@@ -22,6 +22,7 @@ SAVE = ROOT / "larp-perf-scratch/saves/larp-data-prologue"
 INPUT = CAPTURE / "larp-dissect/input.txt"
 HITCH = re.compile(r"^(\S+).*hitch: frame interval exceeded threshold dt_ms=([\d.]+).*\bdraws=(\d+)")
 INTERVAL = re.compile(r"frame interval: asked by the title interval=(\S+) asked_us=(\d+)")
+OUTPUT = None
 TITLE_NAMES = r"^(biscuit|larp|vodka|game_scarlett_master)$"
 
 
@@ -232,6 +233,8 @@ def main():
     check_stop()
     output = CAPTURE / "vodka-bench" / args.tag
     output.mkdir(parents=True)
+    global OUTPUT
+    OUTPUT = output
     if args.cache_seed:
         resources()
         seed_size = sum(path.stat().st_size for path in args.cache_seed.rglob("*") if path.is_file())
@@ -255,4 +258,6 @@ if __name__ == "__main__":
     try:
         main()
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        if OUTPUT:
+            (OUTPUT / "error.txt").write_text(f"{error}\n", encoding="utf-8")
         raise SystemExit(f"bench: {error}") from error
