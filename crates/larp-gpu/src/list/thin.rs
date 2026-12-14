@@ -94,6 +94,28 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// Parses `VODKA_MERGE_SUBMIT_LISTS` (default off; enabled by `1`/`on`/`true`/`yes`).
+fn parse_merge_submit_lists(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+/// Whether consecutive thin-recorded title lists in the same
+/// `ExecuteCommandLists` batch are merged into a single host
+/// `ID3D12GraphicsCommandList` (`VODKA_MERGE_SUBMIT_LISTS=1`, default off).
+pub(crate) fn merge_submit_lists() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = parse_merge_submit_lists(std::env::var("VODKA_MERGE_SUBMIT_LISTS").ok().as_deref());
+        if enabled {
+            tracing::info!("VODKA_MERGE_SUBMIT_LISTS=1: merging consecutive title lists per ExecuteCommandLists batch");
+        }
+        enabled
+    })
+}
+
 mod adapt;
 mod trace;
 use trace::RecordingTrace;
@@ -300,6 +322,7 @@ impl Front {
         let fresh = take_word_buf();
         let words = std::mem::replace(&mut self.words, fresh);
         let refs = std::mem::take(&mut self.refs);
+        let merge = merge_submit_lists();
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push(words);
@@ -307,11 +330,15 @@ impl Front {
             if !refs.is_empty() {
                 inner.refs.extend(refs);
             }
-            let newly_scheduled = !std::mem::replace(&mut inner.scheduled, true);
-            if newly_scheduled && let Some(t) = inner.trace_mut() {
-                t.queued = Some(std::time::Instant::now());
+            if merge {
+                false
+            } else {
+                let newly_scheduled = !std::mem::replace(&mut inner.scheduled, true);
+                if newly_scheduled && let Some(t) = inner.trace_mut() {
+                    t.queued = Some(std::time::Instant::now());
+                }
+                newly_scheduled
             }
-            newly_scheduled
         };
         if !schedule {
             // A thread (of ours, or the title's) is on it and takes this
@@ -719,6 +746,75 @@ impl Recording {
         let _ = self.run_slice(false);
     }
 
+    /// Claims an unscheduled recording with pending chunks for inline
+    /// translation (used when `VODKA_MERGE_SUBMIT_LISTS=1` defers scheduling).
+    fn claim_unscheduled(&self) -> bool {
+        let mut inner = held(&self.inner);
+        if inner.scheduled || !inner.has_pending() {
+            return false;
+        }
+        inner.scheduled = true;
+        true
+    }
+
+    /// Whether this recording is unscheduled, untranslated, and has no back
+    /// list yet — eligible to be merged into a shared host command list.
+    fn can_merge(&self) -> bool {
+        if self.done() || self.back_ptr.load(Acquire) != 0 {
+            return false;
+        }
+        let inner = held(&self.inner);
+        !inner.scheduled && inner.back == 0 && inner.finished == 0 && inner.has_pending()
+    }
+
+    /// Translates all pending chunks of this recording onto `back` using `mode`.
+    /// When `assign_back` is true, this recording takes ownership of `back`
+    /// (for recycling on `Drop`); otherwise `inner.back` stays 0 so only the
+    /// run's first recording owns and recycles `back`.
+    fn run_merged_into(self: &Arc<Self>, back: This, mode: TranslateMode, assign_back: bool) {
+        let chunks = {
+            let mut inner = held(&self.inner);
+            inner.scheduled = true;
+            if assign_back {
+                let b = back as usize;
+                inner.back = b;
+                self.back_ptr.store(b, Release);
+            }
+            let mut taken = Vec::new();
+            while let Some(chunk) = inner.next_chunk() {
+                taken.push(chunk);
+                inner.finished += 1;
+            }
+            taken
+        };
+        let mut kept = Vec::with_capacity(chunks.len());
+        let mut closed = false;
+        for chunk in chunks {
+            let (_, c) = translate_with_mode(back, &chunk, &self.abandoned, mode);
+            closed |= c;
+            kept.push(chunk);
+        }
+        let (refs, wake) = {
+            let mut inner = held(&self.inner);
+            let n = kept.len() as u64;
+            let prev = self.translated.load(Relaxed);
+            self.translated.store(prev.wrapping_add(n), Release);
+            inner.closed = closed;
+            inner.scheduled = false;
+            let wake = inner.needs_wake(closed, &self.waiters);
+            let refs = std::mem::take(&mut inner.refs);
+            self.done.store(true, Release);
+            (refs, wake)
+        };
+        if wake {
+            self.moved.notify_all();
+        }
+        give_back(kept);
+        if !refs.is_empty() {
+            release_refs(refs);
+        }
+    }
+
     fn run_slice(self: &Arc<Self>, worker: bool) -> Option<Arc<Self>> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run(worker)))
             .unwrap_or_else(|_| crate::host::fail(format_args!("a thread that translates lists panicked")))
@@ -992,6 +1088,9 @@ pub(crate) fn for_external(this: This) -> This {
     let Some(recording) = front.recording.clone() else {
         return std::ptr::null();
     };
+    if merge_submit_lists() && recording.claim_unscheduled() {
+        recording.run_guarded();
+    }
     recording.wait(false);
     recording.back()
 }
@@ -1051,6 +1150,81 @@ fn promote_pending(
     first
 }
 
+/// Merges consecutive untranslated recordings of the same command-list kind in
+/// `slots` into a single host `ID3D12GraphicsCommandList` (`VODKA_MERGE_SUBMIT_LISTS=1`).
+/// Returns the number of merged runs created (each run of `m >= 2` lists
+/// eliminates `m - 1` host command lists and their inter-list boundaries).
+fn merge_submitted_slots(slots: &[Option<Arc<Recording>>]) -> usize {
+    let mut merged_runs = 0usize;
+    let n = slots.len();
+    let is_unique = |idx: usize, rec: &Arc<Recording>| {
+        slots
+            .iter()
+            .enumerate()
+            .all(|(j, other)| j == idx || !other.as_ref().is_some_and(|o| Arc::ptr_eq(o, rec)))
+    };
+    let mut i = 0;
+    while i < n {
+        let Some(first) = &slots[i] else {
+            i += 1;
+            continue;
+        };
+        if !first.can_merge() || !is_unique(i, first) {
+            i += 1;
+            continue;
+        }
+        let kind = first.kind;
+        let mut end = i + 1;
+        while end < n {
+            let Some(next) = &slots[end] else {
+                break;
+            };
+            if next.kind != kind || !next.can_merge() || !is_unique(end, next) {
+                break;
+            }
+            end += 1;
+        }
+        if end - i < 2 {
+            // Singleton unscheduled recording: translate inline normally.
+            if first.claim_unscheduled() {
+                first.run_guarded();
+            }
+            i = end;
+            continue;
+        }
+        // Replay consecutive recordings `[i..end]` into a shared back list,
+        // splitting only if a recording ends at a bottom-of-pipe value write
+        // (which requires a fence signal boundary in `Host::submit`).
+        let mut cur = i;
+        while cur < end {
+            if end - cur < 2 {
+                let tail = slots[cur].as_ref().unwrap();
+                if tail.claim_unscheduled() {
+                    tail.run_guarded();
+                }
+                break;
+            }
+            let head = slots[cur].as_ref().unwrap();
+            let back = back_list(kind);
+            head.run_merged_into(back, TranslateMode::MergedFirst, true);
+            cur += 1;
+            let mut merged_any = false;
+            while cur < end && !super::host_ends_at_write(back) {
+                let rec = slots[cur].as_ref().unwrap();
+                rec.run_merged_into(back, TranslateMode::MergedContinue, false);
+                merged_any = true;
+                cur += 1;
+            }
+            super::close_host_only(back);
+            if merged_any {
+                merged_runs += 1;
+            }
+        }
+        i = end;
+    }
+    merged_runs
+}
+
 /// The lists of ours for the title lists of a submission, in order, each
 /// translated to its end (lists not written down as they are).
 ///
@@ -1093,6 +1267,15 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
     }
     let closed_us = if threshold != 0 { thin_t0.elapsed().as_micros() as u64 } else { 0 };
+    if merge_submit_lists() && !pending.is_empty() {
+        merge_submitted_slots(&slots);
+        for rec in &pending {
+            if !rec.done() && rec.claim_unscheduled() {
+                rec.run_guarded();
+            }
+        }
+        pending.retain(|r| !r.done());
+    }
     let incomplete = pending.len();
     if !pending.is_empty() {
         let mut run_inline = |rec: Arc<Recording>| {
@@ -1796,10 +1979,21 @@ fn commands(mut stream: &[u64]) -> impl Iterator<Item = (u64, &[u64])> {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TranslateMode {
+    Normal,
+    MergedFirst,
+    MergedContinue,
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
 fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
+    translate_with_mode(list, stream, abandoned, TranslateMode::Normal)
+}
+
+fn translate_with_mode(list: This, stream: &[u64], abandoned: &AtomicBool, mode: TranslateMode) -> (u64, bool) {
     let (mut calls, mut closed) = (0, false);
     let mut skip = abandoned.load(Acquire);
     for (op, w) in commands(stream) {
@@ -1827,12 +2021,20 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
         let n = w.first().map_or(0, |&n| n as usize);
         match op {
             RESET => {
-                // (Only whether there is an allocator is looked at.)
-                let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
-                super::reset(list, allocator, w[0] as This);
+                if mode == TranslateMode::MergedContinue {
+                    super::reset_for_merged_list(list, w[0] as This);
+                } else {
+                    // (Only whether there is an allocator is looked at.)
+                    let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+                    super::reset(list, allocator, w[0] as This);
+                }
             }
             CLOSE => {
-                super::close(list);
+                if mode == TranslateMode::Normal {
+                    super::close(list);
+                } else {
+                    super::flush_kept_only(list);
+                }
                 closed = true;
             }
             BARRIER => {
@@ -2599,5 +2801,73 @@ mod upload_tests {
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
         list.thin.leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
+    }
+
+    #[test]
+    fn merge_submit_lists_switch_defaults_off_and_parses_enabled() {
+        use crate::list::thin::parse_merge_submit_lists;
+        assert!(!parse_merge_submit_lists(None));
+        assert!(!parse_merge_submit_lists(Some("")));
+        assert!(!parse_merge_submit_lists(Some("0")));
+        assert!(!parse_merge_submit_lists(Some("off")));
+        assert!(!parse_merge_submit_lists(Some("false")));
+        assert!(!parse_merge_submit_lists(Some("no")));
+        assert!(parse_merge_submit_lists(Some("1")));
+        assert!(parse_merge_submit_lists(Some("on")));
+        assert!(parse_merge_submit_lists(Some("true")));
+        assert!(parse_merge_submit_lists(Some("YES")));
+        assert!(parse_merge_submit_lists(Some("  1  ")));
+    }
+
+    #[test]
+    fn merge_submitted_slots_merges_consecutive_same_kind_and_splits_on_boundaries() {
+        use crate::list::thin::{CLOSE, RESET, Recording, held, merge_submitted_slots};
+        use std::sync::Arc;
+        let make_unscheduled = |kind: u32| {
+            let rec = Arc::new(Recording::new(kind));
+            let mut words = Vec::new();
+            words.push(RESET | (1u64 << 16));
+            words.push(0);
+            words.push(CLOSE);
+            let mut inner = held(&rec.inner);
+            inner.chunks.push(words);
+            inner.advance(&rec.handed);
+            drop(inner);
+            rec
+        };
+
+        let r0 = make_unscheduled(0);
+        let r1 = make_unscheduled(0);
+        let r2 = make_unscheduled(0);
+        let r_compute = make_unscheduled(2);
+        let r_dup = make_unscheduled(0);
+        let slots = vec![
+            Some(r0.clone()),
+            Some(r1.clone()),
+            Some(r2.clone()),
+            Some(r_compute.clone()),
+            None,
+            Some(r_dup.clone()),
+            Some(r_dup.clone()),
+        ];
+
+        let runs = merge_submitted_slots(&slots);
+        assert_eq!(runs, 1, "r0..=r2 should merge into 1 run");
+
+        // r0 owns the shared back list; r1 and r2 are done with null back().
+        assert!(r0.done());
+        assert!(!r0.back().is_null());
+        assert!(r1.done());
+        assert!(r1.back().is_null());
+        assert!(r2.done());
+        assert!(r2.back().is_null());
+
+        // r_compute is a different kind singleton: translated inline with its own back().
+        assert!(r_compute.done());
+        assert!(!r_compute.back().is_null());
+
+        // Duplicate r_dup is NOT merged (left untouched for the normal path).
+        assert!(!r_dup.done());
+        assert!(r_dup.back().is_null());
     }
 }

@@ -961,6 +961,39 @@ extern "system" fn close(this: This) -> HRESULT {
     }
     S_OK
 }
+
+/// Flushes kept draw state onto `this`'s host list without closing the host
+/// `ID3D12GraphicsCommandList` (used between merged title lists under
+/// `VODKA_MERGE_SUBMIT_LISTS=1`).
+pub(super) fn flush_kept_only(this: This) {
+    if let Some(host) = host_list(this) {
+        // SAFETY: `this` is one of our internal back lists.
+        let state = unsafe { &(*this.cast::<List>()).state };
+        state.lock().unwrap_or_else(|e| e.into_inner()).flush_kept(host);
+    }
+}
+
+/// Closes `this`'s host `ID3D12GraphicsCommandList` after the last merged title
+/// list in a run (`VODKA_MERGE_SUBMIT_LISTS=1`).
+pub(super) fn close_host_only(this: This) {
+    if let Some(host) = host_list(this) {
+        host.close_title();
+    }
+}
+
+/// Resets only the title-side draw state on an already-open host command list
+/// when continuing a merged run (`VODKA_MERGE_SUBMIT_LISTS=1`).
+pub(super) fn reset_for_merged_list(this: This, pipeline: This) {
+    with_state(this, |_host, state| {
+        state.reset_for_merged_list(pipeline);
+    });
+}
+
+/// Whether `this`'s host list currently ends at a bottom-of-pipe value write
+/// (which requires a fence signal boundary in `Host::submit`).
+pub(super) fn host_ends_at_write(this: This) -> bool {
+    host_list(this).is_some_and(|host| host.ends_at_write())
+}
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
