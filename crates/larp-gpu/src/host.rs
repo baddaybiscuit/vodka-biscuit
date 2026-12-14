@@ -2686,6 +2686,11 @@ pub(crate) struct HostList {
     /// intervening GPU commands or barriers, allowing `VODKA_NARROW_COPY_BARRIERS=1`
     /// to elide a redundant back-to-back `Wait::CopyBefore`.
     copy_after_ready: std::sync::atomic::AtomicBool,
+    /// True when this host list absorbed one or more additional title command
+    /// lists via submit-time chaining (`VODKA_CHAIN_SMALL_LISTS=1` /
+    /// `VODKA_MERGE_SUBMIT_LISTS=1`). Prevents `fold_barriers` from re-emitting
+    /// barriers that were already recorded inline into the merged host list.
+    merged: std::sync::atomic::AtomicBool,
     /// What the last depth copy made equal when `gpu_work` is
     /// GPU_TWIN_SYNCED. The list holds both sides for the recording.
     synced_twin: Mutex<Option<TwinSync>>,
@@ -7977,6 +7982,7 @@ impl Host {
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
                 copy_after_ready: std::sync::atomic::AtomicBool::new(false),
+                merged: std::sync::atomic::AtomicBool::new(false),
                 synced_twin: Mutex::new(None),
                 lazy_twins: Mutex::default(),
                 barrier_batches: Mutex::default(),
@@ -12656,6 +12662,7 @@ impl HostList {
         self.id.store(fresh_id(), Ordering::Relaxed);
         self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
         self.copy_after_ready.store(false, Ordering::Relaxed);
+        self.merged.store(false, Ordering::Relaxed);
         let dirty = self.dirty.swap(0, Ordering::Relaxed);
         if dirty & DIRTY_SYNCED_TWIN != 0 {
             *self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -12805,10 +12812,32 @@ impl HostList {
         self.gpu_work.load(Ordering::Relaxed) != GPU_EMPTY
     }
 
-    /// Keep native recordings for diagnostic command traces and for lists
+    /// Marks this host list as having absorbed one or more additional title
+    /// command lists via submit-time chaining/merging.
+    #[inline(always)]
+    pub(crate) fn mark_merged(&self) {
+        self.merged.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether this host list absorbed additional title command lists.
+    #[inline(always)]
+    pub(crate) fn is_merged(&self) -> bool {
+        self.merged.load(Ordering::Relaxed)
+    }
+
+    /// Whether this host list carries submit-time prelude setup (card fills or
+    /// repeat syncs) that must run before its commands rather than being
+    /// reordered across merged list boundaries.
+    #[inline(always)]
+    pub(crate) fn has_prelude_setup(&self) -> bool {
+        self.has_dirty(DIRTY_CARD_FILLS) || self.repeat().syncs
+    }
+
+    /// Keep native recordings for diagnostic command traces, for merged host
+    /// lists (whose barriers were already recorded inline once), and for lists
     /// with work besides the recorded title barrier batches.
     fn fold_barriers(&self, enabled: bool, take: bool) -> Option<Vec<crate::barriers::Batch>> {
-        if enabled && self.gpu_work.load(Ordering::Relaxed) == GPU_BARRIERS {
+        if enabled && !self.is_merged() && self.gpu_work.load(Ordering::Relaxed) == GPU_BARRIERS {
             self.zones.reset();
             let mut batches = self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner());
             return Some(if take { std::mem::take(&mut *batches) } else { batches.clone() });

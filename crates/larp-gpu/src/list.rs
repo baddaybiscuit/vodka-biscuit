@@ -994,6 +994,20 @@ pub(super) fn reset_for_merged_list(this: This, pipeline: This) {
 pub(super) fn host_ends_at_write(this: This) -> bool {
     host_list(this).is_some_and(|host| host.ends_at_write())
 }
+
+/// Whether `this`'s host list carries submit-time prelude setup (card fills or
+/// repeat syncs) that must not be merged across list boundaries.
+pub(super) fn host_has_prelude_setup(this: This) -> bool {
+    host_list(this).is_some_and(|host| host.has_prelude_setup())
+}
+
+/// Marks `this`'s host list as merged so `fold_barriers` does not re-emit
+/// barriers that were already recorded inline into the merged host list.
+pub(super) fn mark_host_merged(this: This) {
+    if let Some(host) = host_list(this) {
+        host.mark_merged();
+    }
+}
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
