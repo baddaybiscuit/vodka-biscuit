@@ -406,6 +406,7 @@ const TURBO_PRESET_ENV: &[(&str, &str)] = &[
     ("VODKA_FOLD_PRELUDE_BARRIERS", "1"),
     ("VODKA_PRUNE_CROSS_QUEUE_WAITS", "1"),
     ("VODKA_COMPUTE_HIGH_PRIO", "1"),
+    ("VODKA_RTAS_OPT_V2", "1"),
 ];
 
 fn apply_turbo_preset(child: &mut Command, has_user_env: impl Fn(&str) -> bool) {
