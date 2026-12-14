@@ -1771,3 +1771,228 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
 .version-picker p { color: var(--fg-subtle); line-height: 1.5; margin: 12px 0; }
 .version-picker .select-wrap { width: 100%; }
 .version-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 20px; justify-content: flex-end; }
+
+/* ============================================================================
+ * Biscuit theme: strictly monochrome demoscene / keygen aesthetic
+ * Ported from iron-biscuit tools/biscuit/src/launcher_gui.rs (GPL-3.0-or-later)
+ * ============================================================================ */
+
+:root[data-theme="biscuit"] {
+  --font-sans: "Cascadia Mono", "JetBrains Mono", Consolas, "Courier New", monospace;
+  --font-display: "Cascadia Mono", "JetBrains Mono", Consolas, "Courier New", monospace;
+  --font-mono: "Cascadia Mono", "JetBrains Mono", Consolas, "Courier New", monospace;
+  --r: 0px;
+  --r-in: 0px;
+  --radius-xs: 0px;
+  --radius-sm: 0px;
+  --radius-md: 0px;
+  --radius-pill: 0px;
+  --frame: #0b0b0b;
+  --page: #0b0b0b;
+  --raise: #111111;
+  --raise-hi: #1c1c1c;
+  --well: #0b0b0b;
+  --line: #444444;
+  --accent-hi: #f2f2f2;
+  --accent-soft: #1c1c1c;
+}
+
+:root[data-theme="biscuit"] ::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 0;
+  border: 2px solid var(--bg);
+}
+
+:root[data-theme="biscuit"] ::-webkit-scrollbar-thumb:hover {
+  background: var(--fg);
+}
+
+:root[data-theme="biscuit"] .app-frame {
+  border: 1px solid var(--fg);
+  box-shadow: none;
+}
+
+:root[data-theme="biscuit"] .titlebar {
+  background: var(--fg);
+  color: var(--bg);
+  border-bottom: 1px solid var(--fg);
+}
+
+:root[data-theme="biscuit"] .win-btn {
+  color: var(--bg);
+  border-inline-start: 1px solid var(--bg);
+}
+
+:root[data-theme="biscuit"] .win-btn:hover,
+:root[data-theme="biscuit"] .win-btn.close:hover {
+  background: var(--bg);
+  color: var(--fg);
+}
+
+:root[data-theme="biscuit"] .rail {
+  border-inline-end: 1px solid var(--border);
+  padding-top: 10px;
+}
+
+:root[data-theme="biscuit"] .wordmark {
+  padding: 10px;
+  margin-bottom: 14px;
+  border: 1px solid var(--fg);
+  outline: 1px solid var(--border);
+  outline-offset: -4px;
+  background: var(--bg);
+  box-shadow: 4px 4px 0 var(--border);
+}
+
+:root[data-theme="biscuit"] .wordmark-name {
+  font-style: normal;
+  font-stretch: normal;
+  font-size: 18px;
+  line-height: 1.05;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+:root[data-theme="biscuit"] .wordmark-by {
+  border-radius: 0;
+  padding: 2px 6px;
+  font-size: 10px;
+  letter-spacing: 0.12em;
+}
+
+:root[data-theme="biscuit"] .nav-item {
+  height: 36px;
+  border: 1px solid transparent;
+  font-size: 12.5px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+:root[data-theme="biscuit"] .nav-item:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--border);
+  color: var(--fg);
+}
+
+:root[data-theme="biscuit"] .nav-item[aria-selected="true"] {
+  background: var(--fg);
+  color: var(--bg);
+  border-color: var(--fg);
+  font-weight: 700;
+}
+
+:root[data-theme="biscuit"] .nav-item[aria-selected="true"] .nav-pill {
+  background: var(--bg);
+  color: var(--fg);
+}
+
+:root[data-theme="biscuit"] .rail-link {
+  --link-bg: var(--bg);
+  --link-hi: var(--fg);
+  min-height: 42px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: 3px 3px 0 var(--border);
+}
+
+:root[data-theme="biscuit"] .rail-link:hover {
+  background: var(--fg);
+  color: var(--bg);
+  border-color: var(--fg);
+}
+
+:root[data-theme="biscuit"] .rail-update-btn {
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+
+:root[data-theme="biscuit"] .rail-update-btn:hover {
+  background: var(--fg);
+  color: var(--bg);
+  border-color: var(--fg);
+}
+
+:root[data-theme="biscuit"] .canvas {
+  background:
+    repeating-linear-gradient(
+      0deg,
+      rgba(242, 242, 242, 0.025) 0 1px,
+      transparent 1px 3px
+    ),
+    var(--bg);
+}
+
+:root[data-theme="biscuit"] .page-title {
+  font-size: 22px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+:root[data-theme="biscuit"] .card,
+:root[data-theme="biscuit"] .mod-folder,
+:root[data-theme="biscuit"] .notice,
+:root[data-theme="biscuit"] .update-banner,
+:root[data-theme="biscuit"] .drawer,
+:root[data-theme="biscuit"] .version-picker {
+  border: 1px solid var(--border);
+  background: var(--bg);
+  box-shadow: 4px 4px 0 var(--border);
+}
+
+:root[data-theme="biscuit"] .btn,
+:root[data-theme="biscuit"] .seg,
+:root[data-theme="biscuit"] input,
+:root[data-theme="biscuit"] select {
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--fg);
+}
+
+:root[data-theme="biscuit"] .btn {
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+:root[data-theme="biscuit"] .btn:hover:not(:disabled) {
+  background: var(--fg);
+  color: var(--bg);
+  border-color: var(--fg);
+}
+
+:root[data-theme="biscuit"] .btn.primary,
+:root[data-theme="biscuit"] .btn-launch {
+  background: var(--bg);
+  color: var(--fg);
+  border: 1px solid var(--fg);
+  box-shadow: 3px 3px 0 var(--border);
+}
+
+:root[data-theme="biscuit"] .btn.primary:hover:not(:disabled),
+:root[data-theme="biscuit"] .btn-launch:hover:not(:disabled) {
+  background: var(--fg);
+  color: var(--bg);
+}
+
+:root[data-theme="biscuit"] .seg-btn[aria-checked="true"],
+:root[data-theme="biscuit"] .seg-btn.active {
+  background: var(--fg);
+  color: var(--bg);
+}
+
+:root[data-theme="biscuit"] .actionbar {
+  background: var(--bg);
+  border-top: 1px solid var(--fg);
+}
+
+:root[data-theme="biscuit"] .dot {
+  border-radius: 0;
+}
+
+:root[data-theme="biscuit"] .switch,
+:root[data-theme="biscuit"] .switch-track,
+:root[data-theme="biscuit"] .switch-thumb {
+  border-radius: 0;
+}

@@ -1066,5 +1066,7 @@ export default {
   "{0}/{1} Verified": "Zweryfikowano {0}/{1}",
   "{0}/{1} runtimes verified": "Zweryfikowane komponenty: {0}/{1}",
   "−1 Level": "−1 poziom",
-  "−2 Levels": "−2 poziomy"
+  "−2 Levels": "−2 poziomy",
+  "Biscuit": "Biscuit",
+  "Monochrome demoscene / keygen": "Monochromatyczny demoscene / keygen",
 } satisfies Record<string, string>

@@ -1066,5 +1066,7 @@ export default {
   "{0}/{1} Verified": "تم التحقق من {0}/{1}",
   "{0}/{1} runtimes verified": "مكونات التشغيل التي تم التحقق منها: {0}/{1}",
   "−1 Level": "خفض مستوى واحد",
-  "−2 Levels": "خفض مستويين"
+  "−2 Levels": "خفض مستويين",
+  "Biscuit": "Biscuit",
+  "Monochrome demoscene / keygen": "أحادي اللون بأسلوب ديموسين / كيجن",
 } satisfies Record<string, string>

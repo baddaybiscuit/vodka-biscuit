@@ -1281,5 +1281,7 @@ export default {
   "{0}/{1} Verified": "{0}/{1} 검증됨",
   "{0}/{1} runtimes verified": "런타임 {0}/{1} 검증됨",
   "−1 Level": "−1단계",
-  "−2 Levels": "−2단계"
+  "−2 Levels": "−2단계",
+  "Biscuit": "Biscuit",
+  "Monochrome demoscene / keygen": "단색 데모씬 / 키젠",
 } satisfies Record<string, string>
