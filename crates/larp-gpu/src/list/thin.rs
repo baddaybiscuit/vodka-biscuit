@@ -420,6 +420,11 @@ pub(super) struct Front {
     last_ref: usize,
     closed: bool,
     submitted: bool,
+    /// Op-class tracking for submit-time chaining (`VODKA_CHAIN_SMALL_LISTS=1`):
+    /// published into `Recording::prelude_hazard` when the list closes.
+    has_barrier: bool,
+    has_non_barrier_op: bool,
+    has_prelude_setup: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
     /// list closed): kept until the next reset, as without the deferral.
     unrecorded: Vec<Vec<u8>>,
@@ -485,8 +490,21 @@ impl Front {
         self.unrecorded.clear();
         self.closed = false;
         self.submitted = false;
+        self.has_barrier = false;
+        self.has_non_barrier_op = false;
+        self.has_prelude_setup = false;
         self.retain(pipeline);
         self.put(RESET, &[pipeline as u64]);
+    }
+
+    #[inline]
+    fn note_op(&mut self, op: u64) {
+        match op {
+            RESET | CLOSE => {}
+            BARRIER | BARRIER_GROUPS => self.has_barrier = true,
+            UPLOAD => self.has_prelude_setup = true,
+            _ => self.has_non_barrier_op = true,
+        }
     }
 
     #[inline]
@@ -494,6 +512,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.note_op(op);
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.words.len() >= chunk() {
@@ -506,6 +525,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.note_op(op);
         let at = self.words.len();
         self.words.push(0);
         self.words.extend_from_slice(args);
@@ -530,6 +550,16 @@ impl Front {
 
     fn hand_over_with(&mut self, closing: bool, chain: bool, max_held: usize) {
         let Some(recording) = &self.recording else { return };
+        if closing {
+            let mut flags = HAZARD_NONE;
+            if self.has_prelude_setup {
+                flags |= HAZARD_PRELUDE_SETUP;
+            }
+            if self.has_barrier && !self.has_non_barrier_op && !self.has_prelude_setup {
+                flags |= HAZARD_BARRIER_ONLY;
+            }
+            recording.prelude_hazard.store(flags, Release);
+        }
         if self.words.is_empty() {
             return;
         }
@@ -849,7 +879,16 @@ pub(crate) struct Recording {
     /// Chunks handed over, and translated.
     handed: AtomicU64,
     translated: AtomicU64,
+    /// Bitflags (`HAZARD_*`) published when the recording closes, describing
+    /// whether it is barrier-only or carries submit-time prelude setup.
+    prelude_hazard: std::sync::atomic::AtomicU8,
+    /// True once this recording participated in a multi-list merge.
+    merged: AtomicBool,
 }
+
+const HAZARD_NONE: u8 = 0;
+const HAZARD_BARRIER_ONLY: u8 = 1 << 0;
+const HAZARD_PRELUDE_SETUP: u8 = 1 << 1;
 
 #[derive(Default)]
 struct Inner {
@@ -946,7 +985,28 @@ impl Recording {
             abandoned: AtomicBool::new(false),
             handed: AtomicU64::new(0),
             translated: AtomicU64::new(0),
+            prelude_hazard: std::sync::atomic::AtomicU8::new(HAZARD_NONE),
+            merged: AtomicBool::new(false),
         }
+    }
+
+    fn has_prelude_hazard(&self) -> bool {
+        self.prelude_hazard.load(Acquire) & HAZARD_PRELUDE_SETUP != 0
+    }
+
+    #[cfg(test)]
+    fn is_barrier_only(&self) -> bool {
+        self.prelude_hazard.load(Acquire) & HAZARD_BARRIER_ONLY != 0
+    }
+
+    #[cfg(test)]
+    fn is_merged(&self) -> bool {
+        self.merged.load(Acquire)
+    }
+
+    #[cfg(test)]
+    fn set_prelude_hazard(&self, bits: u8) {
+        self.prelude_hazard.store(bits, Release);
     }
 
     fn done(&self) -> bool {
@@ -1048,6 +1108,9 @@ impl Recording {
     /// (for recycling on `Drop`); otherwise `inner.back` stays 0 so only the
     /// run's first recording owns and recycles `back`.
     fn run_merged_into(self: &Arc<Self>, back: This, mode: TranslateMode, assign_back: bool) {
+        if mode == TranslateMode::MergedContinue {
+            self.merged.store(true, Release);
+        }
         let chunks = {
             let mut inner = held(&self.inner);
             inner.scheduled = true;
@@ -1505,7 +1568,7 @@ fn run_merged_chunk(kind: u32, recordings: &[Arc<Recording>]) -> (usize, usize) 
         head.run_merged_into(back, TranslateMode::MergedFirst, true);
         cur += 1;
         let mut run_lists = 1usize;
-        while cur < end && !super::host_ends_at_write(back) {
+        while cur < end && !super::host_ends_at_write(back) && !super::host_has_prelude_setup(back) {
             let rec = &recordings[cur];
             rec.run_merged_into(back, TranslateMode::MergedContinue, false);
             run_lists += 1;
@@ -1513,6 +1576,8 @@ fn run_merged_chunk(kind: u32, recordings: &[Arc<Recording>]) -> (usize, usize) 
         }
         super::close_host_only(back);
         if run_lists >= 2 {
+            head.merged.store(true, Release);
+            super::mark_host_merged(back);
             merged_runs += 1;
             merged_lists += run_lists;
         }
@@ -1555,13 +1620,18 @@ fn merge_submitted_slots_with_mode(
             i += 1;
             continue;
         }
+        if first.has_prelude_hazard() {
+            singletons.push(first.clone());
+            i += 1;
+            continue;
+        }
         let kind = first.kind;
         let mut end = i + 1;
         while end < n {
             let Some(next) = &slots[end] else {
                 break;
             };
-            if next.kind != kind || !next.can_merge() || !is_unique(end, next) {
+            if next.kind != kind || !next.can_merge() || next.has_prelude_hazard() || !is_unique(end, next) {
                 break;
             }
             end += 1;
@@ -3516,5 +3586,113 @@ mod upload_tests {
 
         // Clean up READY.
         super::held(&super::READY).retain(|r| !Arc::ptr_eq(r, &r0) && !Arc::ptr_eq(r, &r_large));
+    }
+
+    #[test]
+    fn chain_merge_absorbs_barrier_only_and_breaks_on_prelude_setup() {
+        use std::sync::Arc;
+        use super::{CLOSE, RESET, Recording, held};
+
+        let make_unscheduled = |kind: u32, hazard: u8| {
+            let rec = Arc::new(Recording::new(kind));
+            let mut words = Vec::new();
+            words.push(RESET | (1u64 << 16));
+            words.push(0);
+            words.push(CLOSE);
+            let mut inner = held(&rec.inner);
+            inner.chunks.push(words);
+            inner.advance(&rec.handed);
+            drop(inner);
+            rec.set_prelude_hazard(hazard);
+            rec
+        };
+
+        // [work, barrier-only, work] merges cleanly into a single host list run.
+        let w0 = make_unscheduled(0, super::HAZARD_NONE);
+        let b1 = make_unscheduled(0, super::HAZARD_BARRIER_ONLY);
+        let w2 = make_unscheduled(0, super::HAZARD_NONE);
+        let slots = vec![Some(w0.clone()), Some(b1.clone()), Some(w2.clone())];
+        let (runs, lists_merged) = super::merge_submitted_slots_with_mode(&slots, super::MergeChunksMode::Off, 1);
+        assert_eq!(runs, 1, "barrier-only list should be absorbed into the surrounding run");
+        assert_eq!(lists_merged, 3);
+        assert!(w0.done() && b1.done() && w2.done());
+        assert!(b1.is_barrier_only());
+        assert!(w0.is_merged() && b1.is_merged() && w2.is_merged());
+        assert!(!w0.back().is_null() && b1.back().is_null() && w2.back().is_null());
+
+        // [work, prelude-setup, work] must never merge across the setup boundary.
+        let s0 = make_unscheduled(0, super::HAZARD_NONE);
+        let s1 = make_unscheduled(0, super::HAZARD_PRELUDE_SETUP);
+        let s2 = make_unscheduled(0, super::HAZARD_NONE);
+        let setup_slots = vec![Some(s0.clone()), Some(s1.clone()), Some(s2.clone())];
+        let (runs, lists_merged) =
+            super::merge_submitted_slots_with_mode(&setup_slots, super::MergeChunksMode::Off, 1);
+        assert_eq!(runs, 0, "must not merge across a submit-time prelude setup boundary");
+        assert_eq!(lists_merged, 0);
+        assert!(s0.done() && s1.done() && s2.done());
+        assert!(!s0.is_merged() && !s1.is_merged() && !s2.is_merged());
+        assert!(!s0.back().is_null() && !s1.back().is_null() && !s2.back().is_null());
+
+        // [work, work, prelude-setup, work, work] splits into 2 merged runs + 1 standalone setup list.
+        let recs = vec![
+            make_unscheduled(0, super::HAZARD_NONE),
+            make_unscheduled(0, super::HAZARD_NONE),
+            make_unscheduled(0, super::HAZARD_PRELUDE_SETUP),
+            make_unscheduled(0, super::HAZARD_NONE),
+            make_unscheduled(0, super::HAZARD_NONE),
+        ];
+        let split_slots: Vec<Option<Arc<Recording>>> = recs.iter().cloned().map(Some).collect();
+        let (runs, lists_merged) =
+            super::merge_submitted_slots_with_mode(&split_slots, super::MergeChunksMode::Off, 1);
+        assert_eq!(runs, 2);
+        assert_eq!(lists_merged, 4);
+        assert!(recs.iter().all(|r| r.done()));
+        assert!(!recs[0].back().is_null() && recs[1].back().is_null());
+        assert!(!recs[2].back().is_null() && !recs[2].is_merged());
+        assert!(!recs[3].back().is_null() && recs[4].back().is_null());
+    }
+
+    #[test]
+    fn front_classifies_barrier_only_and_prelude_setup_hazards() {
+        super::HELD_SMALL.with(|h| h.borrow_mut().clear());
+
+        // Barrier-only recording.
+        let mut f_barrier = super::Front::default();
+        f_barrier.begin(0, std::ptr::null());
+        f_barrier.put(super::BARRIER, &[0]);
+        f_barrier.put(super::CLOSE, &[]);
+        f_barrier.closed = true;
+        let r_barrier = f_barrier.recording.clone().unwrap();
+        f_barrier.hand_over_with(true, true, 4);
+        f_barrier.submitted = true;
+        assert!(r_barrier.is_barrier_only());
+        assert!(!r_barrier.has_prelude_hazard());
+
+        // Recording with both barrier and non-barrier work is not barrier-only.
+        let mut f_mixed = super::Front::default();
+        f_mixed.begin(0, std::ptr::null());
+        f_mixed.put(super::BARRIER, &[0]);
+        f_mixed.put(0, &[3, 1, 0, 0]);
+        f_mixed.put(super::CLOSE, &[]);
+        f_mixed.closed = true;
+        let r_mixed = f_mixed.recording.clone().unwrap();
+        f_mixed.hand_over_with(true, true, 4);
+        f_mixed.submitted = true;
+        assert!(!r_mixed.is_barrier_only());
+        assert!(!r_mixed.has_prelude_hazard());
+
+        // Recording with UPLOAD is marked as carrying submit-time prelude setup.
+        let mut f_upload = super::Front::default();
+        f_upload.begin(0, std::ptr::null());
+        f_upload.note_op(super::UPLOAD);
+        f_upload.put(super::CLOSE, &[]);
+        f_upload.closed = true;
+        let r_upload = f_upload.recording.clone().unwrap();
+        f_upload.hand_over_with(true, true, 4);
+        f_upload.submitted = true;
+        assert!(!r_upload.is_barrier_only());
+        assert!(r_upload.has_prelude_hazard());
+
+        super::HELD_SMALL.with(|h| h.borrow_mut().clear());
     }
 }
