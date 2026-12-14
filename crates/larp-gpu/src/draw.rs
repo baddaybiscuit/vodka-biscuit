@@ -372,6 +372,87 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     }
 }
 
+const TABLE_WORDS_CACHE_SIZE: usize = 64;
+const TABLE_WORDS_CACHE_MASK: usize = TABLE_WORDS_CACHE_SIZE - 1;
+
+#[derive(Clone, Default)]
+struct TableWordsEntry {
+    hash: u64,
+    chunk: usize,
+    offset: u64,
+    words: Vec<u32>,
+}
+
+/// Per-list 64-entry direct-mapped content-hashed cache for transient table
+/// scratch placements (`State::put`). Verifies exact word-slice equality on
+/// every lookup so hash collisions can never return a wrong slot.
+#[derive(Default)]
+struct TableWordsCache {
+    list: u64,
+    heap: usize,
+    slots: Box<[TableWordsEntry]>,
+}
+
+impl TableWordsCache {
+    #[inline]
+    fn hash_words(words: &[u32]) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (words.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        for &w in words {
+            h ^= u64::from(w);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h
+    }
+
+    #[inline]
+    fn get(&self, list_id: u64, heap_key: usize, words: &[u32]) -> Option<(usize, u64)> {
+        if self.list != list_id || self.heap != heap_key || self.slots.is_empty() {
+            return None;
+        }
+        let hash = Self::hash_words(words);
+        let entry = &self.slots[(hash as usize) & TABLE_WORDS_CACHE_MASK];
+        if entry.chunk != 0 && entry.hash == hash && entry.words.as_slice() == words {
+            Some((entry.chunk, entry.offset))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, list_id: u64, heap_key: usize, words: &[u32], chunk: usize, offset: u64) {
+        if chunk == 0 {
+            return;
+        }
+        if self.list != list_id || self.heap != heap_key {
+            self.clear();
+            self.list = list_id;
+            self.heap = heap_key;
+        }
+        if self.slots.is_empty() {
+            self.slots = vec![TableWordsEntry::default(); TABLE_WORDS_CACHE_SIZE].into_boxed_slice();
+        }
+        let hash = Self::hash_words(words);
+        let entry = &mut self.slots[(hash as usize) & TABLE_WORDS_CACHE_MASK];
+        entry.hash = hash;
+        entry.chunk = chunk;
+        entry.offset = offset;
+        entry.words.clear();
+        entry.words.extend_from_slice(words);
+    }
+
+    fn clear(&mut self) {
+        self.list = 0;
+        self.heap = 0;
+        for entry in &mut self.slots {
+            entry.chunk = 0;
+            entry.words.clear();
+        }
+    }
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -511,6 +592,9 @@ pub(crate) struct State {
     /// keyed by `(built_chunk, built_offset, table_plan_ptr)` -> `(chunk, offset, len)`.
     own_cache_list: u64,
     own_table_cache: crate::host::FastMap<(usize, u64, usize), (usize, u64, usize)>,
+    /// Per-list content-hashed transient table placement cache for [`State::put`],
+    /// gated behind `VODKA_TABLE_CACHE=1`. Cleared on list reset and `tables_done`.
+    table_words_cache: TableWordsCache,
     /// 1-entry MRU for `list_views`: `(heap_key, chunk, view_slot)`.
     last_list_view: (usize, usize, u32),
     /// Per-list scratch-word slab sub-allocator for [`State::place`].
@@ -1386,6 +1470,7 @@ impl State {
         self.byte_views.clear();
         self.own_cache_list = 0;
         self.own_table_cache.clear();
+        self.table_words_cache.clear();
         self.last_list_view = (0, 0, 0);
         self.place_slab.clear();
         self.tables_gone = true;
@@ -3469,6 +3554,7 @@ impl State {
             byte_views,
             own_cache_list,
             own_table_cache,
+            table_words_cache,
             last_list_view,
             place_slab,
             last_staged_heap,
@@ -3553,6 +3639,7 @@ impl State {
         byte_views.reuse();
         *own_cache_list = 0;
         own_table_cache.reuse();
+        table_words_cache.clear();
         *last_list_view = (0, 0, 0);
         place_slab.clear();
         *last_staged_heap = (0, false);
@@ -7774,10 +7861,20 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         words: &[u32],
     ) -> Option<(usize, u64)> {
+        let cache_on = crate::tablefill::table_cache_enabled();
+        let list_id = list.id();
+        if cache_on
+            && let Some(hit) = self.table_words_cache.get(list_id, heap_key, words)
+        {
+            return Some(hit);
+        }
         let (chunk, offset, to) = self.place(list, heap_key, host, PlaceRequest::Table(words.len()))?;
         // SAFETY: room for these words of the list's scratch memory, which
         // nothing else writes.
         unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
+        if cache_on {
+            self.table_words_cache.insert(list_id, heap_key, words, chunk, offset);
+        }
         Some((chunk, offset))
     }
 
@@ -10573,16 +10670,64 @@ mod tests {
         assert_eq!(s.last_list_view, (heap_key, 0xBEEF, 42));
         assert!(!s.has_list_view(heap_key + 1, 0xBEEF));
 
-        // `tables_done()` clears slab, list_views, own_table_cache, and SlotTable prior/made.
+        // `tables_done()` clears slab, list_views, own_table_cache, table_words_cache, and SlotTable prior/made.
         s.table_slots[0][0].built.prior = true;
         s.own_table_cache.insert((0xBEEF, 0, 1), (0xBEEF, 64, 8));
+        s.table_words_cache.insert(9, heap_key, &[10, 20, 30], 0xBEEF, 128);
+        assert_eq!(s.table_words_cache.get(9, heap_key, &[10, 20, 30]), Some((0xBEEF, 128)));
         s.place_slab.note_direct(9, 0xBEEF);
         s.tables_done();
         assert!(!s.table_slots[0][0].built.prior);
         assert!(s.list_views.is_empty());
         assert!(s.own_table_cache.is_empty());
+        assert_eq!(s.table_words_cache.get(9, heap_key, &[10, 20, 30]), None);
         assert_eq!(s.last_list_view, (0, 0, 0));
         assert_eq!(s.place_slab.active_for(9), (0, 0, 0));
+    }
+
+    #[test]
+    fn table_words_cache_hits_misses_collision_safety_and_invalidation() {
+        let mut cache = TableWordsCache::default();
+        assert!(cache.slots.is_empty());
+        assert_eq!(cache.get(1, 0x100, &[1, 2, 3]), None);
+
+        // Insert and hit with identical words.
+        cache.insert(1, 0x100, &[1, 2, 3], 0xAAA0, 64);
+        assert_eq!(cache.get(1, 0x100, &[1, 2, 3]), Some((0xAAA0, 64)));
+
+        // Different words or different length miss.
+        assert_eq!(cache.get(1, 0x100, &[1, 2, 4]), None);
+        assert_eq!(cache.get(1, 0x100, &[1, 2, 3, 0]), None);
+
+        // Collision safety: force the exact same hash into the bucket for different words.
+        let target_words = [9u32, 8, 7, 6];
+        let target_hash = TableWordsCache::hash_words(&target_words);
+        let idx = (target_hash as usize) & TABLE_WORDS_CACHE_MASK;
+        cache.slots[idx].hash = target_hash;
+        cache.slots[idx].chunk = 0xBAD0;
+        cache.slots[idx].offset = 999;
+        cache.slots[idx].words = vec![9, 8, 7, 5]; // Same hash & len, different content!
+        assert_eq!(cache.get(1, 0x100, &target_words), None);
+
+        // Different list_id or heap_key misses and invalidates prior entries on insert.
+        assert_eq!(cache.get(2, 0x100, &[1, 2, 3]), None);
+        assert_eq!(cache.get(1, 0x200, &[1, 2, 3]), None);
+        cache.insert(2, 0x100, &[42], 0xBBB0, 128);
+        assert_eq!(cache.get(1, 0x100, &[1, 2, 3]), None);
+        assert_eq!(cache.get(2, 0x100, &[42]), Some((0xBBB0, 128)));
+
+        // Explicit clear invalidates all entries.
+        cache.clear();
+        assert_eq!(cache.get(2, 0x100, &[42]), None);
+    }
+
+    #[test]
+    fn state_reset_clears_table_words_cache() {
+        let mut s = State::default();
+        s.table_words_cache.insert(7, 0x1234, &[1, 2, 3, 4], 0xCAFE, 256);
+        assert_eq!(s.table_words_cache.get(7, 0x1234, &[1, 2, 3, 4]), Some((0xCAFE, 256)));
+        s.reset(std::ptr::null());
+        assert_eq!(s.table_words_cache.get(7, 0x1234, &[1, 2, 3, 4]), None);
     }
 }
 
