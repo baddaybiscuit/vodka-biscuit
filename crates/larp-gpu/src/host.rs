@@ -2636,6 +2636,10 @@ pub(crate) struct HostList {
     /// recorded since the list opened. Empty / state-only lists are skipped
     /// at `ExecuteCommandLists` (`Host::submit`).
     gpu_work: std::sync::atomic::AtomicU8,
+    /// True immediately after a `barriers::Wait::CopyAfter` barrier with no
+    /// intervening GPU commands or barriers, allowing `VODKA_NARROW_COPY_BARRIERS=1`
+    /// to elide a redundant back-to-back `Wait::CopyBefore`.
+    copy_after_ready: std::sync::atomic::AtomicBool,
     /// What the last depth copy made equal when `gpu_work` is
     /// GPU_TWIN_SYNCED. The list holds both sides for the recording.
     synced_twin: Mutex<Option<TwinSync>>,
@@ -7853,6 +7857,7 @@ impl Host {
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
+                copy_after_ready: std::sync::atomic::AtomicBool::new(false),
                 synced_twin: Mutex::new(None),
                 barrier_batches: Mutex::default(),
                 pending_close: std::sync::atomic::AtomicBool::new(false),
@@ -12424,6 +12429,7 @@ impl HostList {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
         self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
+        self.copy_after_ready.store(false, Ordering::Relaxed);
         let dirty = self.dirty.swap(0, Ordering::Relaxed);
         if dirty & DIRTY_SYNCED_TWIN != 0 {
             *self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -12515,11 +12521,25 @@ impl HostList {
     /// Only known read-only work can retain a synchronized depth region.
     #[inline(always)]
     pub(crate) fn note_gpu_commands(&self, preserves_twin: impl FnOnce() -> bool) {
+        self.copy_after_ready.store(false, Ordering::Relaxed);
         let work = self.gpu_work.load(Ordering::Relaxed);
         let next = work_after_command(work, preserves_twin);
         if next != work {
             self.gpu_work.store(next, Ordering::Relaxed);
         }
+    }
+
+    /// Marks that `Wait::CopyAfter` was just recorded on this list.
+    #[inline(always)]
+    pub(crate) fn mark_copy_after_ready(&self) {
+        self.copy_after_ready.store(true, Ordering::Relaxed);
+    }
+
+    /// Consumes the `copy_after_ready` flag, returning true if `Wait::CopyAfter`
+    /// was the immediately preceding command with no intervening GPU work.
+    #[inline(always)]
+    pub(crate) fn consume_copy_after_ready(&self) -> bool {
+        self.copy_after_ready.swap(false, Ordering::Relaxed)
     }
 
     /// A synchronization-only command recorded natively.
