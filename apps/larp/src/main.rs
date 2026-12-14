@@ -17,6 +17,7 @@ mod run;
 mod shader;
 mod subrender;
 mod title_clock;
+mod title_edges;
 mod translate;
 mod weather;
 
