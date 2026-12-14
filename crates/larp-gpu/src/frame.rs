@@ -11,7 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -82,6 +82,13 @@ static CLOCK: Mutex<FrameClock> = Mutex::new(FrameClock {
     live: None,
 });
 static FRAME: AtomicU64 = AtomicU64::new(0);
+static UNCAPPED: AtomicBool = AtomicBool::new(false);
+
+/// Enable immediate infinite waits after the launcher has adjusted the title
+/// simulation clock. Finite waits still use the scheduled clock.
+pub fn enable_uncapped() {
+    UNCAPPED.store(true, Ordering::Relaxed);
+}
 
 /// Remember the effective setting at boot without starting the title's clock.
 pub fn configure_fps(fps: Option<u32>) {
@@ -245,10 +252,17 @@ pub(crate) extern "system" fn wait(
     larp_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
-    let (mut tick, mut wait) = next_tick(kind);
+    let immediate = timeout_ms == u32::MAX && UNCAPPED.load(Ordering::Relaxed);
+    let (mut tick, mut wait) = if immediate {
+        // Reserve the event atomically, even if multiple callers wait on
+        // the same kind. Origin frame numbers are assigned below as usual.
+        (last(kind).fetch_add(1, Ordering::Relaxed) + 1, Duration::ZERO)
+    } else {
+        next_tick(kind)
+    };
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A poll: its time is up before the clock's next tick can come.
-    let poll = limit < clock_interval();
+    let poll = !immediate && limit < clock_interval();
     let _timed = crate::framewaits::call(if poll {
         crate::framewaits::Call::EventPoll
     } else {

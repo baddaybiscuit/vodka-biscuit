@@ -16,6 +16,9 @@ mod pieces;
 mod run;
 mod shader;
 mod subrender;
+mod title_clock;
+mod title_edges;
+mod title_waits;
 mod translate;
 mod weather;
 
