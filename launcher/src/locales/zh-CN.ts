@@ -1,5 +1,7 @@
 // Simplified Chinese launcher translations — originally contributed by @megumiss (PR #137).
 export default {
+  "vodka-biscuit Turbo Preset": "vodka-biscuit Turbo 预设",
+  "Enables the verified vodka-biscuit optimization preset (uncapped FPS, 5 subrender workers, direct allocators, fast waits, and barrier/RTAS/mesh/wave64 opts).": "启用经过验证的 vodka-biscuit 优化预设（解锁帧率、5 个子渲染线程、直接分配器、快速等待以及 barrier/RTAS/mesh/wave64 优化）。",
   "Automatic controller layout": "自动匹配手柄布局",
   "Match on-foot keyboard controls to the in-game controller layout. Turn off to use your button bindings directly.": "使步行时的键盘操作与游戏内的手柄布局一致。关闭后将直接使用你设置的按键绑定。",
   "Bindings changed on disk. Your edit was not saved. Reload and try again.": "磁盘上的按键绑定已更改。你的修改未保存。请重新加载后再试。",

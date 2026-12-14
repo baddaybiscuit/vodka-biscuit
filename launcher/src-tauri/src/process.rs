@@ -381,6 +381,35 @@ fn is_managed_larp_env(upper_name: &str) -> bool {
 
 const NATIVE_MODS_OVERRIDE: &str = "LARP_NO_MODS";
 
+/// Verified clean optimization preset for the `vodka-biscuit` Turbo Preset toggle.
+const TURBO_PRESET_ENV: &[(&str, &str)] = &[
+    ("LARP_UNCAPPED", "1"),
+    ("LARP_REFLEX", "off"),
+    ("LARP_SUBRENDER_WORKERS", "5"),
+    ("LARP_HEAP_DIRECT", "1"),
+    ("LARP_OBJECT_DIRECT", "1"),
+    ("VODKA_DIRECT_ALLOC", "1"),
+    ("VODKA_DIRECT_ALLOC_SLOTS", "32"),
+    ("VODKA_DIRECT_ALLOC_WIDE", "1"),
+    ("VODKA_TPAGE_CURSOR", "1"),
+    ("VODKA_HANDOFF_FAST_WAIT", "1"),
+    ("VODKA_DSTORAGE_FAST_WAIT", "1"),
+    ("VODKA_BARRIER_COALESCE_V2", "1"),
+    ("VODKA_NARROW_COPY_BARRIERS", "1"),
+    ("VODKA_LAZY_DEPTH_TWINS", "1"),
+    ("VODKA_RTAS_OPT", "1"),
+    ("VODKA_GLOBAL_WAVE64_OPT", "1"),
+    ("VODKA_MESH_OPT", "1"),
+];
+
+fn apply_turbo_preset(child: &mut Command, has_user_env: impl Fn(&str) -> bool) {
+    for &(key, value) in TURBO_PRESET_ENV {
+        if !has_user_env(key) {
+            child.env(key, value);
+        }
+    }
+}
+
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
     prepare_command_for_adapter(config, root, kind, std::env::var_os("LARP_WARP").as_deref())
 }
@@ -676,6 +705,9 @@ fn prepare_command_for_adapter(
     }
     if let Some(cap) = launch.dstorage_cache_gb {
         child.env("LARP_DSTORAGE_CACHE_GB", cap.to_string());
+    }
+    if launch.turbo_preset {
+        apply_turbo_preset(&mut child, |key| std::env::var_os(key).is_some());
     }
 
     child

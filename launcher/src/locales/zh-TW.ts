@@ -1,6 +1,8 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "vodka-biscuit Turbo Preset": "vodka-biscuit Turbo 預設",
+  "Enables the verified vodka-biscuit optimization preset (uncapped FPS, 5 subrender workers, direct allocators, fast waits, and barrier/RTAS/mesh/wave64 opts).": "啟用經過驗證的 vodka-biscuit 最佳化預設（解鎖幀率、5 個子算繪執行緒、直接配置器、快速等待以及 barrier/RTAS/mesh/wave64 最佳化）。",
   "Automatic controller layout": "自動套用控制器配置",
   "Match on-foot keyboard controls to the in-game controller layout. Turn off to use your button bindings directly.": "讓步行時的鍵盤操作符合遊戲中的控制器配置。關閉後將直接使用你設定的按鍵綁定。",
   "Bindings changed on disk. Your edit was not saved. Reload and try again.": "磁碟上的按鍵綁定已變更。你的修改尚未儲存。請重新載入後再試。",
