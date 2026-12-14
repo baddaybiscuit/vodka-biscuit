@@ -1509,6 +1509,30 @@ impl Batch {
         self.textures.is_empty() && self.globals == [FULL]
     }
 
+    /// Whether `other` can be folded into `self` as a single `Barrier` call
+    /// without combining two transitions on the same texture resource.
+    pub(crate) fn can_merge(&self, other: &Self) -> bool {
+        !self.textures.iter().any(|a| other.textures.iter().any(|b| a.resource == b.resource))
+    }
+
+    /// Fold `other` into `self` and deduplicate the combined global barriers.
+    /// Caller must ensure `self.can_merge(&other)` is true.
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.globals.extend(other.globals);
+        dedup_globals(&mut self.globals);
+        self.textures.extend(other.textures);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn globals(&self) -> &[Global] {
+        &self.globals
+    }
+
+    #[cfg(test)]
+    pub(crate) fn textures(&self) -> &[Texture] {
+        &self.textures
+    }
+
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList7) {
         record(list, &self.globals, &self.textures);
     }
@@ -2512,5 +2536,28 @@ mod copy_source_layout_tests {
         assert_eq!(d.sync, [SYNC_COMPUTE_SHADING, SYNC_COPY]);
         assert_eq!(d.access, [ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST]);
         assert_eq!(d.layout, [27, LAYOUT_COPY_DEST]);
+    }
+
+    #[test]
+    fn batch_merge_coalesces_disjoint_textures_and_dedups_globals() {
+        let tex = |ptr: usize| Texture {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+            layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_COPY_SOURCE],
+            resource: ptr as *mut core::ffi::c_void,
+            sub: WHOLE,
+            flags: 0,
+        };
+        let g1 = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        let mut a = Batch::new(&[g1], &[tex(0x1000)]);
+        let b = Batch::new(&[g1], &[tex(0x2000)]);
+        assert!(a.can_merge(&b));
+        a.merge(b);
+        assert_eq!(a.globals().len(), 1);
+        assert_eq!(a.textures().len(), 2);
+
+        // Same texture resource pointer must NOT merge (preserves chained layout transitions).
+        let c = Batch::new(&[], &[tex(0x1000)]);
+        assert!(!a.can_merge(&c));
     }
 }
