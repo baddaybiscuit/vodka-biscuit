@@ -138,7 +138,7 @@ def run(exe, cache, output, args, capture=False):
         pictures = output / "frames"
         pictures.mkdir()
         env.update(LARP_CAPTURE=str(pictures), LARP_CAPTURE_WORLD="1", LARP_CAPTURE_WORLD_EVERY="1000000")
-    command = [str(exe), "run", str(args.game), "--execute", "--console", "series-x"]
+    command = [str(exe), "run", str(args.game), "--execute", "--console", args.console]
     with exe.open("rb") as binary:
         digest = hashlib.file_digest(binary, "sha256").hexdigest()
     meta = {"command": command, "sha256": digest,
@@ -209,6 +209,7 @@ def main():
     parser.add_argument("--game", type=Path, default=GAME)
     parser.add_argument("--save", type=Path, default=SAVE)
     parser.add_argument("--input", type=Path, default=INPUT)
+    parser.add_argument("--console", choices=("series-x", "series-s"), default="series-x")
     parser.add_argument("--limit", type=int, default=240, help="seconds before requesting shutdown")
     parser.add_argument("--skip", type=int, default=10)
     parser.add_argument("--duration", type=int, default=45)
