@@ -218,7 +218,7 @@ struct Buffer {
 /// mip count, all of them for `u32::MAX`; or first mip, mips, first slice,
 /// slices, first plane, planes) and the flags (1: discard).
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Texture {
     pub(crate) sync: [u32; 2],
     pub(crate) access: [u32; 2],
@@ -914,24 +914,110 @@ fn barrier_merge_enabled() -> bool {
     *ON.get_or_init(|| barrier_merge_setting(std::env::var("LARP_BARRIER_MERGE").ok().as_deref()))
 }
 
+/// The `VODKA_BARRIER_COALESCE_V2=1` opt-in setting (default off): enables
+/// exact same-access global barrier coalescing (shared sync-before or
+/// sync-after) and no-op / duplicate texture barrier pruning within a single
+/// `title_groups` call.
+fn barrier_coalesce_v2_setting(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
+}
+
+fn barrier_coalesce_v2_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = barrier_coalesce_v2_setting(std::env::var("VODKA_BARRIER_COALESCE_V2").ok().as_deref());
+        tracing::info!(on, "perf: barrier coalesce v2 (VODKA_BARRIER_COALESCE_V2)");
+        on
+    })
+}
+
+/// Union of two non-split sync masks; `SYNC_ALL` stands alone per D3D12
+/// Enhanced Barriers validation rules.
+fn merge_sync(a: u32, b: u32) -> u32 {
+    if (a | b) & SYNC_ALL != 0 { SYNC_ALL } else { a | b }
+}
+
+/// Merges non-split `Global` barriers that share identical `access` masks and
+/// either the same `sync[0]` or the same `sync[1]` by unioning the differing
+/// sync side. Semantically exact: introduces no extra stage dependencies.
+fn coalesce_same_access_globals(entries: &mut Vec<Global>) {
+    if entries.len() <= 1 {
+        return;
+    }
+    let mut out: Vec<Global> = Vec::with_capacity(entries.len());
+    for &g in entries.iter() {
+        if has_split(g) {
+            out.push(g);
+            continue;
+        }
+        let mut combined = false;
+        for prev in &mut out {
+            if has_split(*prev) || prev.access != g.access {
+                continue;
+            }
+            if prev.sync[0] == g.sync[0] {
+                prev.sync[1] = merge_sync(prev.sync[1], g.sync[1]);
+                combined = true;
+                break;
+            }
+            if prev.sync[1] == g.sync[1] {
+                prev.sync[0] = merge_sync(prev.sync[0], g.sync[0]);
+                combined = true;
+                break;
+            }
+        }
+        if !combined {
+            out.push(g);
+        }
+    }
+    *entries = out;
+}
+
+/// Drops pure no-op texture barriers (same layout, `SYNC_NONE` on either side,
+/// no `DISCARD` flag) and deduplicates exact duplicate non-discard, non-split
+/// texture barriers within a single `title_groups` call.
+fn prune_textures(textures: &mut Vec<Texture>) {
+    if textures.is_empty() {
+        return;
+    }
+    let mut write = 0;
+    for read in 0..textures.len() {
+        let t = textures[read];
+        let is_noop = t.layout[0] == t.layout[1]
+            && (t.sync[0] == SYNC_NONE || t.sync[1] == SYNC_NONE)
+            && t.flags == 0;
+        if is_noop {
+            continue;
+        }
+        let is_split = (t.sync[0] | t.sync[1]) & SYNC_SPLIT != 0;
+        let is_discard = t.flags & BARRIER_FLAG_DISCARD != 0;
+        if !is_split && !is_discard && textures[..write].contains(&t) {
+            continue;
+        }
+        textures[write] = t;
+        write += 1;
+    }
+    textures.truncate(write);
+}
+
 /// Deduplicates, same-sync merges, and subsumption-prunes `Global` barriers
 /// in place within a single call (see [`dedup_globals_with`]), collapses the
 /// slice to `[FULL]` when `FULL` is already present.
 fn dedup_globals(kept: &mut Vec<Global>) {
-    dedup_globals_with(kept, barrier_merge_enabled());
+    dedup_globals_with_v2(kept, barrier_merge_enabled(), barrier_coalesce_v2_enabled());
+}
+
+fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
+    dedup_globals_with_v2(kept, merge_enabled, false);
 }
 
 /// [`dedup_globals`] with the merge and subsumption pass switched by
-/// `merge_enabled` (the `LARP_BARRIER_MERGE` kill-switch). When it is
-/// on, entries with identical sync masks first merge by unioning both
-/// access slots -- only where neither side is `NO_ACCESS` and the
-/// combined pair is still one D3D12 takes in a global barrier
-/// ([`Global::global_takes`]) -- and an entry then drops when another
-/// entry in the same call covers it on both sync and both access slots
-/// ([`sync_covers`], [`access_covers`]). Split entries take no part in
-/// either step. When it is off, only the exact-duplicate removal and
-/// `FULL` collapse below run.
-fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
+/// `merge_enabled` (the `LARP_BARRIER_MERGE` kill-switch) and optional
+/// same-access coalescing switched by `coalesce_v2`
+/// (`VODKA_BARRIER_COALESCE_V2`).
+fn dedup_globals_with_v2(kept: &mut Vec<Global>, merge_enabled: bool, coalesce_v2: bool) {
     if merge_enabled && kept.len() > 1 {
         if kept.contains(&FULL) {
             // `FULL` covers every non-split entry; split halves keep
@@ -971,6 +1057,9 @@ fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
             if !combined {
                 merged.push(g);
             }
+        }
+        if coalesce_v2 {
+            coalesce_same_access_globals(&mut merged);
         }
         // 2. Drop entries covered on both sync and both access slots by
         //    another entry in the same call (exact duplicates keep the
@@ -1558,6 +1647,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
+        }
+        if barrier_coalesce_v2_enabled() {
+            prune_textures(&mut read.textures);
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
@@ -2512,5 +2604,109 @@ mod copy_source_layout_tests {
         assert_eq!(d.sync, [SYNC_COMPUTE_SHADING, SYNC_COPY]);
         assert_eq!(d.access, [ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST]);
         assert_eq!(d.layout, [27, LAYOUT_COPY_DEST]);
+    }
+
+    #[test]
+    fn barrier_coalesce_v2_flag_defaults_off_and_accepts_truthy() {
+        assert!(!barrier_coalesce_v2_setting(None));
+        assert!(!barrier_coalesce_v2_setting(Some("")));
+        assert!(!barrier_coalesce_v2_setting(Some("0")));
+        assert!(!barrier_coalesce_v2_setting(Some("off")));
+        assert!(barrier_coalesce_v2_setting(Some("1")));
+        assert!(barrier_coalesce_v2_setting(Some(" 1 ")));
+        assert!(barrier_coalesce_v2_setting(Some("on")));
+        assert!(barrier_coalesce_v2_setting(Some("TRUE")));
+    }
+
+    #[test]
+    fn coalesce_v2_merges_same_access_shared_sync_side() {
+        let mut globals = vec![
+            Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            },
+            Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_VERTEX_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            },
+            Global {
+                sync: [SYNC_COPY, SYNC_PIXEL_SHADING | SYNC_VERTEX_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            },
+        ];
+        dedup_globals_with_v2(&mut globals, true, true);
+        assert_eq!(
+            globals,
+            vec![Global {
+                sync: [SYNC_COMPUTE_SHADING | SYNC_COPY, SYNC_PIXEL_SHADING | SYNC_VERTEX_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            }]
+        );
+    }
+
+    #[test]
+    fn coalesce_v2_preserves_split_barriers_and_collapses_sync_all() {
+        let split = Global {
+            sync: [SYNC_COMPUTE_SHADING | SYNC_SPLIT, SYNC_PIXEL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let mut globals = vec![
+            split,
+            Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            },
+            Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            },
+        ];
+        dedup_globals_with_v2(&mut globals, true, true);
+        assert_eq!(
+            globals,
+            vec![
+                split,
+                Global {
+                    sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+                    access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn prune_textures_drops_noops_and_exact_dups_but_keeps_transitions_and_discards() {
+        let res = 0x1000 as *mut core::ffi::c_void;
+        let noop = Texture {
+            sync: [SYNC_NONE, SYNC_PIXEL_SHADING],
+            access: [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE],
+            layout: [LAYOUT_GENERIC_READ, LAYOUT_GENERIC_READ],
+            resource: res,
+            sub: WHOLE,
+            flags: 0,
+        };
+        let transition = Texture {
+            sync: [SYNC_NONE, SYNC_RENDER_TARGET],
+            access: [ACCESS_NO_ACCESS, 0x8],
+            layout: [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET],
+            resource: res,
+            sub: WHOLE,
+            flags: 0,
+        };
+        let discard = Texture {
+            sync: [SYNC_NONE, SYNC_NONE],
+            access: [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS],
+            layout: [LAYOUT_COMMON, LAYOUT_COMMON],
+            resource: res,
+            sub: WHOLE,
+            flags: BARRIER_FLAG_DISCARD,
+        };
+        let mut textures = vec![noop, transition, transition, discard, discard];
+        prune_textures(&mut textures);
+        // noop dropped; duplicate transition collapsed to 1; discards preserved.
+        assert_eq!(textures.len(), 3);
+        assert_eq!(textures[0], transition);
+        assert_eq!(textures[1], discard);
+        assert_eq!(textures[2], discard);
     }
 }
