@@ -94,6 +94,56 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// Mode for parallel chunked command-list merging (`VODKA_MERGE_SUBMIT_CHUNKS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MergeChunksMode {
+    /// Disabled (default).
+    Off,
+    /// Split each consecutive run evenly across up to `threads()` worker chunks
+    /// (each chunk having at least 2 title lists when possible).
+    Auto,
+    /// Split each consecutive run into balanced chunks of at most `N` (`>= 2`)
+    /// title lists per merged host command list.
+    MaxPerList(usize),
+}
+
+/// Parses `VODKA_MERGE_SUBMIT_CHUNKS` (default off; `auto` or integer `N >= 2`).
+fn parse_merge_submit_chunks(raw: Option<&str>) -> MergeChunksMode {
+    let Some(val) = raw.map(|v| v.trim().to_ascii_lowercase()) else {
+        return MergeChunksMode::Off;
+    };
+    match val.as_str() {
+        "" | "0" | "1" | "off" | "false" | "no" => MergeChunksMode::Off,
+        "auto" => MergeChunksMode::Auto,
+        other => match other.parse::<usize>() {
+            Ok(n) if n >= 2 => MergeChunksMode::MaxPerList(n),
+            _ => MergeChunksMode::Off,
+        },
+    }
+}
+
+/// Returns the configured parallel chunked merge mode (`VODKA_MERGE_SUBMIT_CHUNKS`,
+/// default off).
+fn merge_submit_chunks() -> MergeChunksMode {
+    static MODE: OnceLock<MergeChunksMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_merge_submit_chunks(std::env::var("VODKA_MERGE_SUBMIT_CHUNKS").ok().as_deref());
+        match mode {
+            MergeChunksMode::Off => {}
+            MergeChunksMode::Auto => {
+                tracing::info!("VODKA_MERGE_SUBMIT_CHUNKS=auto: parallel chunked merging across worker threads");
+            }
+            MergeChunksMode::MaxPerList(n) => {
+                tracing::info!(
+                    max_per_list = n,
+                    "VODKA_MERGE_SUBMIT_CHUNKS={n}: parallel chunked merging (max {n} title lists per host list)"
+                );
+            }
+        }
+        mode
+    })
+}
+
 /// Parses `VODKA_MERGE_SUBMIT_LISTS` (default off; enabled by `1`/`on`/`true`/`yes`).
 fn parse_merge_submit_lists(raw: Option<&str>) -> bool {
     matches!(
@@ -103,11 +153,14 @@ fn parse_merge_submit_lists(raw: Option<&str>) -> bool {
 }
 
 /// Whether consecutive thin-recorded title lists in the same
-/// `ExecuteCommandLists` batch are merged into a single host
-/// `ID3D12GraphicsCommandList` (`VODKA_MERGE_SUBMIT_LISTS=1`, default off).
+/// `ExecuteCommandLists` batch are merged into host `ID3D12GraphicsCommandList`s
+/// (`VODKA_MERGE_SUBMIT_LISTS=1` or `VODKA_MERGE_SUBMIT_CHUNKS=N|auto`, default off).
 pub(crate) fn merge_submit_lists() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
+        if merge_submit_chunks() != MergeChunksMode::Off {
+            return true;
+        }
         let enabled = parse_merge_submit_lists(std::env::var("VODKA_MERGE_SUBMIT_LISTS").ok().as_deref());
         if enabled {
             tracing::info!("VODKA_MERGE_SUBMIT_LISTS=1: merging consecutive title lists per ExecuteCommandLists batch");
@@ -477,6 +530,58 @@ fn give_back_to(streams: Vec<Vec<u64>>, pool: &Mutex<Pool>) {
 /// Recordings with words to translate, waiting for a thread.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
+
+/// Parallel merged-chunk translation jobs dispatched by `VODKA_MERGE_SUBMIT_CHUNKS`.
+/// Workers check `MERGE_JOBS` while holding `READY` before waiting on `WORK`.
+static MERGE_JOBS: Mutex<VecDeque<Arc<MergeJob>>> = Mutex::new(VecDeque::new());
+
+struct MergeBatch {
+    remaining: Mutex<usize>,
+    done: Condvar,
+}
+
+impl MergeBatch {
+    fn new(count: usize) -> Self {
+        Self {
+            remaining: Mutex::new(count),
+            done: Condvar::new(),
+        }
+    }
+
+    fn wait(&self) {
+        let mut rem = held(&self.remaining);
+        while *rem > 0 {
+            rem = self.done.wait(rem).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct BatchGuard<'a>(&'a MergeBatch);
+
+impl Drop for BatchGuard<'_> {
+    fn drop(&mut self) {
+        let mut rem = held(&self.0.remaining);
+        *rem = rem.saturating_sub(1);
+        if *rem == 0 {
+            self.0.done.notify_all();
+        }
+    }
+}
+
+struct MergeJob {
+    kind: u32,
+    recordings: Vec<Arc<Recording>>,
+    merged_runs: std::sync::atomic::AtomicUsize,
+    batch: Arc<MergeBatch>,
+}
+
+impl MergeJob {
+    fn run(&self) {
+        let _guard = BatchGuard(&self.batch);
+        let runs = run_merged_chunk(self.kind, &self.recordings);
+        self.merged_runs.store(runs, Release);
+    }
+}
 
 // Ordinary hand-offs stay FIFO. A worker draining a long background list
 // checks for blocked submissions only between complete chunks (#811).
@@ -1028,17 +1133,27 @@ fn start() {
                 }
             }
             loop {
-                let mut recording = {
+                let work = {
                     let mut ready = held(&READY);
                     loop {
+                        if let Some(job) = held(&MERGE_JOBS).pop_front() {
+                            break Err(job);
+                        }
                         if let Some(r) = take_ready(&mut ready, SUBMITTING.load(Acquire) != 0) {
-                            break r;
+                            break Ok(r);
                         }
                         ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
                     }
                 };
-                while let Some(next) = recording.run_slice(true) {
-                    recording = next;
+                match work {
+                    Ok(mut recording) => {
+                        while let Some(next) = recording.run_slice(true) {
+                            recording = next;
+                        }
+                    }
+                    Err(job) => {
+                        job.run();
+                    }
                 }
             }
         };
@@ -1150,12 +1265,82 @@ fn promote_pending(
     first
 }
 
-/// Merges consecutive untranslated recordings of the same command-list kind in
-/// `slots` into a single host `ID3D12GraphicsCommandList` (`VODKA_MERGE_SUBMIT_LISTS=1`).
-/// Returns the number of merged runs created (each run of `m >= 2` lists
-/// eliminates `m - 1` host command lists and their inter-list boundaries).
-fn merge_submitted_slots(slots: &[Option<Arc<Recording>>]) -> usize {
+/// Splits a consecutive run of `run_len` mergeable recordings into balanced
+/// `(start, end)` sub-ranges according to `mode` and `workers`.
+fn plan_merge_chunks(run_len: usize, mode: MergeChunksMode, workers: usize) -> Vec<(usize, usize)> {
+    if run_len == 0 {
+        return Vec::new();
+    }
+    let num_chunks = match mode {
+        MergeChunksMode::Off => 1,
+        MergeChunksMode::Auto => (run_len / 2).min(workers.max(1)).max(1),
+        MergeChunksMode::MaxPerList(max_per_list) => run_len.div_ceil(max_per_list.max(2)),
+    };
+    if num_chunks <= 1 {
+        return vec![(0, run_len)];
+    }
+    let base = run_len / num_chunks;
+    let extra = run_len % num_chunks;
+    let mut chunks = Vec::with_capacity(num_chunks);
+    let mut offset = 0;
+    for idx in 0..num_chunks {
+        let len = base + usize::from(idx < extra);
+        if len > 0 {
+            chunks.push((offset, offset + len));
+            offset += len;
+        }
+    }
+    chunks
+}
+
+/// Replays `recordings` (all of `kind`) into a shared host `ID3D12GraphicsCommandList`,
+/// splitting only if a recording ends at a bottom-of-pipe value write (which
+/// requires a fence signal boundary in `Host::submit`).
+fn run_merged_chunk(kind: u32, recordings: &[Arc<Recording>]) -> usize {
     let mut merged_runs = 0usize;
+    let end = recordings.len();
+    let mut cur = 0;
+    while cur < end {
+        if end - cur < 2 {
+            let tail = &recordings[cur];
+            if tail.claim_unscheduled() {
+                tail.run_guarded();
+            }
+            break;
+        }
+        let head = &recordings[cur];
+        let back = back_list(kind);
+        head.run_merged_into(back, TranslateMode::MergedFirst, true);
+        cur += 1;
+        let mut merged_any = false;
+        while cur < end && !super::host_ends_at_write(back) {
+            let rec = &recordings[cur];
+            rec.run_merged_into(back, TranslateMode::MergedContinue, false);
+            merged_any = true;
+            cur += 1;
+        }
+        super::close_host_only(back);
+        if merged_any {
+            merged_runs += 1;
+        }
+    }
+    merged_runs
+}
+
+/// Merges consecutive untranslated recordings of the same command-list kind in
+/// `slots` into host `ID3D12GraphicsCommandList`s.
+///
+/// With `mode == MergeChunksMode::Off` (`VODKA_MERGE_SUBMIT_LISTS=1`), each
+/// consecutive run is merged into one host list inline. With
+/// `VODKA_MERGE_SUBMIT_CHUNKS=N|auto`, runs are split into balanced chunks and
+/// dispatched in parallel across Vodka's `larp-list-*` worker pool (with the
+/// calling thread also executing chunks inline), preserving exact submission
+/// order via `slots`.
+fn merge_submitted_slots_with_mode(
+    slots: &[Option<Arc<Recording>>],
+    mode: MergeChunksMode,
+    workers: usize,
+) -> usize {
     let n = slots.len();
     let is_unique = |idx: usize, rec: &Arc<Recording>| {
         slots
@@ -1163,6 +1348,10 @@ fn merge_submitted_slots(slots: &[Option<Arc<Recording>>]) -> usize {
             .enumerate()
             .all(|(j, other)| j == idx || !other.as_ref().is_some_and(|o| Arc::ptr_eq(o, rec)))
     };
+
+    let mut chunks: Vec<(u32, Vec<Arc<Recording>>)> = Vec::new();
+    let mut singletons: Vec<Arc<Recording>> = Vec::new();
+
     let mut i = 0;
     while i < n {
         let Some(first) = &slots[i] else {
@@ -1185,44 +1374,90 @@ fn merge_submitted_slots(slots: &[Option<Arc<Recording>>]) -> usize {
             end += 1;
         }
         if end - i < 2 {
-            // Singleton unscheduled recording: translate inline normally.
-            if first.claim_unscheduled() {
-                first.run_guarded();
-            }
+            singletons.push(first.clone());
             i = end;
             continue;
         }
-        // Replay consecutive recordings `[i..end]` into a shared back list,
-        // splitting only if a recording ends at a bottom-of-pipe value write
-        // (which requires a fence signal boundary in `Host::submit`).
-        let mut cur = i;
-        while cur < end {
-            if end - cur < 2 {
-                let tail = slots[cur].as_ref().unwrap();
-                if tail.claim_unscheduled() {
-                    tail.run_guarded();
-                }
-                break;
-            }
-            let head = slots[cur].as_ref().unwrap();
-            let back = back_list(kind);
-            head.run_merged_into(back, TranslateMode::MergedFirst, true);
-            cur += 1;
-            let mut merged_any = false;
-            while cur < end && !super::host_ends_at_write(back) {
-                let rec = slots[cur].as_ref().unwrap();
-                rec.run_merged_into(back, TranslateMode::MergedContinue, false);
-                merged_any = true;
-                cur += 1;
-            }
-            super::close_host_only(back);
-            if merged_any {
-                merged_runs += 1;
-            }
+        let planned = plan_merge_chunks(end - i, mode, workers);
+        for (start, stop) in planned {
+            let recs: Vec<Arc<Recording>> = slots[i + start..i + stop]
+                .iter()
+                .map(|s| s.as_ref().unwrap().clone())
+                .collect();
+            chunks.push((kind, recs));
         }
         i = end;
     }
+
+    let mut merged_runs = 0usize;
+    if chunks.len() <= 1 {
+        for (kind, recs) in chunks {
+            merged_runs += run_merged_chunk(kind, &recs);
+        }
+        for rec in singletons {
+            if rec.claim_unscheduled() {
+                rec.run_guarded();
+            }
+        }
+        return merged_runs;
+    }
+
+    // Dispatch all but the first chunk to the `larp-list-*` worker pool, run
+    // the first chunk inline, then help drain any still-queued chunks and
+    // singletons before waiting for in-flight worker chunks to finish.
+    let batch = Arc::new(MergeBatch::new(chunks.len()));
+    let mut jobs: Vec<Arc<MergeJob>> = Vec::with_capacity(chunks.len());
+    for (kind, recordings) in chunks {
+        jobs.push(Arc::new(MergeJob {
+            kind,
+            recordings,
+            merged_runs: std::sync::atomic::AtomicUsize::new(0),
+            batch: batch.clone(),
+        }));
+    }
+    let first_job = jobs[0].clone();
+    {
+        let mut queue = held(&MERGE_JOBS);
+        for job in &jobs[1..] {
+            queue.push_back(job.clone());
+        }
+    }
+    {
+        // Synchronize with workers sleeping on `WORK` under `READY`.
+        let _ready = held(&READY);
+        WORK.notify_all();
+    }
+
+    // Execute the first chunk inline on the submitting thread.
+    first_job.run();
+
+    // Help drain any queued chunks from `MERGE_JOBS` so we never sit idle
+    // (and never deadlock if no background workers are running, e.g. in tests).
+    while let Some(job) = held(&MERGE_JOBS).pop_front() {
+        job.run();
+    }
+
+    // Translate any singleton recordings inline while workers finish.
+    for rec in singletons {
+        if rec.claim_unscheduled() {
+            rec.run_guarded();
+        }
+    }
+
+    batch.wait();
+    for job in &jobs {
+        merged_runs += job.merged_runs.load(Acquire);
+    }
     merged_runs
+}
+
+/// Merges consecutive untranslated recordings of the same command-list kind in
+/// `slots` into a single host `ID3D12GraphicsCommandList` (`VODKA_MERGE_SUBMIT_LISTS=1`).
+/// Returns the number of merged runs created (each run of `m >= 2` lists
+/// eliminates `m - 1` host command lists and their inter-list boundaries).
+#[cfg(test)]
+fn merge_submitted_slots(slots: &[Option<Arc<Recording>>]) -> usize {
+    merge_submitted_slots_with_mode(slots, MergeChunksMode::Off, 1)
 }
 
 /// The lists of ours for the title lists of a submission, in order, each
@@ -1268,7 +1503,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     }
     let closed_us = if threshold != 0 { thin_t0.elapsed().as_micros() as u64 } else { 0 };
     if merge_submit_lists() && !pending.is_empty() {
-        merge_submitted_slots(&slots);
+        merge_submitted_slots_with_mode(&slots, merge_submit_chunks(), threads());
         for rec in &pending {
             if !rec.done() && rec.claim_unscheduled() {
                 rec.run_guarded();
@@ -2869,5 +3104,101 @@ mod upload_tests {
         // Duplicate r_dup is NOT merged (left untouched for the normal path).
         assert!(!r_dup.done());
         assert!(r_dup.back().is_null());
+    }
+
+    #[test]
+    fn merge_submit_chunks_switch_defaults_off_and_parses_modes() {
+        use crate::list::thin::{MergeChunksMode, parse_merge_submit_chunks};
+        assert_eq!(parse_merge_submit_chunks(None), MergeChunksMode::Off);
+        assert_eq!(parse_merge_submit_chunks(Some("")), MergeChunksMode::Off);
+        assert_eq!(parse_merge_submit_chunks(Some("0")), MergeChunksMode::Off);
+        assert_eq!(parse_merge_submit_chunks(Some("1")), MergeChunksMode::Off);
+        assert_eq!(parse_merge_submit_chunks(Some("off")), MergeChunksMode::Off);
+        assert_eq!(parse_merge_submit_chunks(Some("false")), MergeChunksMode::Off);
+        assert_eq!(parse_merge_submit_chunks(Some("no")), MergeChunksMode::Off);
+        assert_eq!(parse_merge_submit_chunks(Some("invalid")), MergeChunksMode::Off);
+        assert_eq!(parse_merge_submit_chunks(Some("auto")), MergeChunksMode::Auto);
+        assert_eq!(parse_merge_submit_chunks(Some("  AUTO  ")), MergeChunksMode::Auto);
+        assert_eq!(parse_merge_submit_chunks(Some("2")), MergeChunksMode::MaxPerList(2));
+        assert_eq!(parse_merge_submit_chunks(Some("4")), MergeChunksMode::MaxPerList(4));
+        assert_eq!(parse_merge_submit_chunks(Some(" 6 ")), MergeChunksMode::MaxPerList(6));
+    }
+
+    #[test]
+    fn plan_merge_chunks_splits_balanced_and_preserves_coverage() {
+        use crate::list::thin::{MergeChunksMode, plan_merge_chunks};
+        assert_eq!(plan_merge_chunks(0, MergeChunksMode::Auto, 8), vec![]);
+        assert_eq!(plan_merge_chunks(10, MergeChunksMode::Off, 8), vec![(0, 10)]);
+        assert_eq!(
+            plan_merge_chunks(5, MergeChunksMode::MaxPerList(4), 8),
+            vec![(0, 3), (3, 5)]
+        );
+        assert_eq!(
+            plan_merge_chunks(8, MergeChunksMode::MaxPerList(4), 8),
+            vec![(0, 4), (4, 8)]
+        );
+        assert_eq!(
+            plan_merge_chunks(10, MergeChunksMode::MaxPerList(4), 8),
+            vec![(0, 4), (4, 7), (7, 10)]
+        );
+        assert_eq!(
+            plan_merge_chunks(8, MergeChunksMode::Auto, 4),
+            vec![(0, 2), (2, 4), (4, 6), (6, 8)]
+        );
+        assert_eq!(
+            plan_merge_chunks(3, MergeChunksMode::Auto, 8),
+            vec![(0, 3)]
+        );
+    }
+
+    #[test]
+    fn merge_submitted_slots_with_mode_splits_chunks_and_preserves_submission_order() {
+        use crate::list::thin::{
+            CLOSE, MergeChunksMode, RESET, Recording, held, merge_submitted_slots_with_mode,
+        };
+        use std::sync::Arc;
+        let make_unscheduled = |kind: u32| {
+            let rec = Arc::new(Recording::new(kind));
+            let mut words = Vec::new();
+            words.push(RESET | (1u64 << 16));
+            words.push(0);
+            words.push(CLOSE);
+            let mut inner = held(&rec.inner);
+            inner.chunks.push(words);
+            inner.advance(&rec.handed);
+            drop(inner);
+            rec
+        };
+
+        // 10 consecutive direct lists with MaxPerList(4) -> 3 chunks: [0..4], [4..7], [7..10].
+        let recs: Vec<Arc<Recording>> = (0..10).map(|_| make_unscheduled(0)).collect();
+        let slots: Vec<Option<Arc<Recording>>> = recs.iter().cloned().map(Some).collect();
+        let runs = merge_submitted_slots_with_mode(&slots, MergeChunksMode::MaxPerList(4), 8);
+        assert_eq!(runs, 3, "10 lists with max_per_list=4 should produce 3 merged chunks");
+
+        let mut head_indices = Vec::new();
+        for (idx, rec) in recs.iter().enumerate() {
+            assert!(rec.done(), "recording {idx} should be done");
+            if !rec.back().is_null() {
+                head_indices.push(idx);
+            }
+        }
+        assert_eq!(
+            head_indices,
+            vec![0, 4, 7],
+            "chunk heads must preserve exact submission order"
+        );
+
+        // 8 consecutive direct lists with Auto and 4 workers -> 4 chunks: [0..2], [2..4], [4..6], [6..8].
+        let auto_recs: Vec<Arc<Recording>> = (0..8).map(|_| make_unscheduled(0)).collect();
+        let auto_slots: Vec<Option<Arc<Recording>>> = auto_recs.iter().cloned().map(Some).collect();
+        let auto_runs = merge_submitted_slots_with_mode(&auto_slots, MergeChunksMode::Auto, 4);
+        assert_eq!(auto_runs, 4);
+        let auto_heads: Vec<usize> = auto_recs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, r)| (!r.back().is_null()).then_some(idx))
+            .collect();
+        assert_eq!(auto_heads, vec![0, 2, 4, 6]);
     }
 }
