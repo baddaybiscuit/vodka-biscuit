@@ -891,6 +891,10 @@ struct Structure {
     compacted: Option<(Arc<PostBuild>, u32)>,
     /// An updated structure: where the card writes its newest update's compacted size.
     updated: Option<(Arc<PostBuild>, u32)>,
+    /// Conservative fingerprint of CPU-fed BLAS inputs (geometry, flags, transforms,
+    /// and `watch::region_epoch`s) when `VODKA_RTAS_OPT_V2=1`; `None` for TLASes or
+    /// any BLAS with GPU-written / unwatched / unverified inputs.
+    cpu_blas_key: Option<u64>,
 }
 
 impl Structure {
@@ -2326,10 +2330,12 @@ struct Job {
     /// Rehydrates and oversized bottom levels use a slab. Other builds
     /// retain the exact range checked by [`placed`] until recording.
     placement: Placement,
-    /// A build's: its range of the title's scratch buffer, the host address and the bytes
-    /// ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no scratch,
-    /// and the layer's own is used.
-    scratch: Option<(u64, u64)>,
+    /// A build's: its range of the title's scratch buffer, the host address, the bytes,
+    /// and its backing host resource ([`title_scratch`]). `None` for a rehydrate's: the
+    /// title gives a rehydrate no scratch, and the layer's own is used.
+    scratch: Option<(u64, u64, ID3D12Resource)>,
+    /// Bottom level: input shadow copies for `VODKA_RTAS_OPT_V2=1` unchanged-BLAS check.
+    input_copies: Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
     posts: Vec<u64>,
@@ -2414,7 +2420,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
 /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
 /// counted (the record at `dest` ends), when the description names no scratch, the address
 /// is in no memory the card owns, or its host address is not on 256 bytes.
-fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
+fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64, ID3D12Resource)> {
     let refuse = |why: usize| {
         C[why].fetch_add(1, Ordering::Relaxed);
         map().as_mut().and_then(|m| gone(m, dest));
@@ -2441,8 +2447,9 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
     if !gpu.is_multiple_of(256) {
         return refuse(C_SCRATCH_UNALIGNED);
     }
+    let resource = copy.buffer.clone();
     COPIES.with(|c| c.borrow_mut().push((copy, at, range)));
-    Some((gpu, range))
+    Some((gpu, range, resource))
 }
 
 fn ordered_scratch_addresses(addresses: &[u64]) -> std::borrow::Cow<'_, [u64]> {
@@ -2754,6 +2761,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 compactable,
                 compacted,
                 updated,
+                cpu_blas_key: None,
             },
         );
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -2803,6 +2811,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         geom_sig: 0,
         placement: Placement::Slab,
         scratch: None,
+        input_copies: Vec::new(),
         posts: Vec::new(),
         #[cfg(feature = "diagnostics")]
         described: Vec::new(),
@@ -2861,6 +2870,9 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
             }
             Err(r) => return refuse(r),
         }
+    }
+    if rtas_opt_v2_on() {
+        job.input_copies = copies.clone();
     }
     COPIES.with(|c| c.borrow_mut().extend(copies));
     Some(job)
@@ -3040,6 +3052,120 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
 fn rtas_opt_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VODKA_RTAS_OPT").is_some_and(|v| v == "1"))
+}
+
+fn parse_rtas_opt_v2(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| v == "1")
+}
+
+/// Opt-in (`VODKA_RTAS_OPT_V2=1`, default off; composes cleanly with `VODKA_RTAS_OPT=1`):
+/// 1. Scopes inter-build UAV barriers when `title_scratch` is used to the resolved
+///    title scratch `ID3D12Resource`s (plus destination and layer scratch resources),
+///    falling back to a global UAV barrier only when a resource cannot be resolved.
+/// 2. Epoch-gates unchanged CPU-fed BLASes: skips redundant `BuildRaytracingAccelerationStructure`
+///    calls when all geometry/index/transform inputs are verified CPU-fed with unchanged
+///    `watch::region_epoch`, identical descriptor/params, and already built in the same dest buffer.
+fn rtas_opt_v2_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_rtas_opt_v2(std::env::var_os("VODKA_RTAS_OPT_V2").as_deref()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BlasSkipCandidate {
+    top: bool,
+    rehydrate: bool,
+    has_post_asks: bool,
+    gpu: u64,
+    resource_raw: usize,
+    build_flags: u32,
+    geom_sig: u64,
+    cpu_blas_key: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExistingBlasState {
+    top: bool,
+    gpu: u64,
+    resource_raw: usize,
+    build_flags: u32,
+    geom_sig: u64,
+    cpu_blas_key: Option<u64>,
+}
+
+fn can_skip_unchanged_blas(
+    rtas_opt_v2: bool,
+    existing: Option<ExistingBlasState>,
+    candidate: BlasSkipCandidate,
+) -> bool {
+    if !rtas_opt_v2 || candidate.top || candidate.rehydrate || candidate.has_post_asks {
+        return false;
+    }
+    let Some(key) = candidate.cpu_blas_key else {
+        return false;
+    };
+    let Some(prev) = existing else {
+        return false;
+    };
+    !prev.top
+        && prev.gpu == candidate.gpu
+        && prev.resource_raw == candidate.resource_raw
+        && prev.build_flags == candidate.build_flags
+        && prev.geom_sig == candidate.geom_sig
+        && prev.cpu_blas_key == Some(key)
+}
+
+fn compute_cpu_blas_key(job: &Job, flags: u32) -> Option<u64> {
+    if job.top || job.input_copies.is_empty() {
+        return None;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    mix(job.geom_sig);
+    mix(u64::from(flags & !PERFORM_UPDATE));
+    mix(u64::from(job.count));
+    for (copy, at, len) in &job.input_copies {
+        if copy.owned() || copy.unwatched() || copy.writes_pending() || *len == 0 {
+            return None;
+        }
+        let end = at.checked_add(*len)?;
+        let start_usize = usize::try_from(*at).ok()?;
+        let end_usize = usize::try_from(end).ok()?;
+        mix(copy.id());
+        mix(*at);
+        mix(*len);
+        mix(crate::watch::region_epoch(start_usize, end_usize));
+    }
+    for (g, _, bytes) in &job.transforms {
+        mix(*g as u64);
+        for &w in bytes {
+            mix(u64::from(w));
+        }
+    }
+    for (g, (src_gpu, bias), triangles, swap, ib_bytes) in &job.decodes {
+        mix(*g as u64);
+        mix(*src_gpu);
+        mix(*bias);
+        mix(u64::from(*triangles));
+        mix(u64::from(*swap));
+        mix(u64::from(*ib_bytes));
+    }
+    for (g, (src_gpu, bias), vertices, stride) in &job.positions {
+        mix(*g as u64);
+        mix(*src_gpu);
+        mix(*bias);
+        mix(u64::from(*vertices));
+        mix(u64::from(*stride));
+    }
+    for g in &job.geometries {
+        // SAFETY: `geometry` only creates triangle descriptions.
+        let t = unsafe { g.Anonymous.Triangles };
+        mix(t.VertexBuffer.StartAddress);
+        mix(t.IndexBuffer);
+    }
+    Some(h)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3833,6 +3959,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // The distinct destination resources of `descs`, for scoped UAV barriers
     // around the builds (several builds may share one block resource).
     let mut build_resources: Vec<ID3D12Resource> = Vec::new();
+    // Resolved title scratch resources when `VODKA_RTAS_OPT_V2=1`, so inter-build
+    // barriers can be scoped rather than falling back to a global UAV barrier.
+    let mut title_scratch_resources: Vec<ID3D12Resource> = Vec::new();
+    let mut unresolved_title_scratch = false;
+    let rtas_opt_v2 = rtas_opt_v2_on();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
     // offset in it, for a rehydrate).
     let mut build_memory = Vec::new();
@@ -3908,6 +4039,40 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 gone(m, job.dest);
                 continue;
             };
+            let cpu_blas_key = if rtas_opt_v2 && !job.top && !rehydrate {
+                compute_cpu_blas_key(job, flags)
+            } else {
+                None
+            };
+            let existing_blas = m.get(&job.dest).map(|s| ExistingBlasState {
+                top: s.top,
+                gpu: s.gpu,
+                resource_raw: s.resource.as_raw() as usize,
+                build_flags: s.build_flags,
+                geom_sig: s.geom_sig,
+                cpu_blas_key: s.cpu_blas_key,
+            });
+            if can_skip_unchanged_blas(
+                rtas_opt_v2,
+                existing_blas,
+                BlasSkipCandidate {
+                    top: job.top,
+                    rehydrate,
+                    has_post_asks: !job.posts.is_empty(),
+                    gpu,
+                    resource_raw: resource.as_raw() as usize,
+                    build_flags: flags & !PERFORM_UPDATE,
+                    geom_sig,
+                    cpu_blas_key,
+                },
+            ) {
+                l.keep(&resource);
+                keep_span(l, &span);
+                if let Some(lease) = &lease {
+                    l.hold(Box::new(lease.clone()));
+                }
+                continue;
+            }
             // The mapping could change across an allocation. Do not use a
             // Radeon query or flags resolved for a different source.
             if updating
@@ -3931,15 +4096,22 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 continue;
             };
             let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
-            let scratch = match job.scratch {
+            let scratch = match &job.scratch {
                 // (an update the layer makes a full build needs the full build's scratch, more
                 // than the title gave it)
-                Some((_, range)) if need > range => {
+                Some((_, range, _)) if need > *range => {
                     C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
                     gone(m, job.dest);
                     continue;
                 }
-                Some((at, _)) => Ok(at),
+                Some((at, _, scratch_res)) => {
+                    if rtas_opt_v2 {
+                        collect_build_resource(&mut title_scratch_resources, scratch_res);
+                    } else {
+                        unresolved_title_scratch = true;
+                    }
+                    Ok(*at)
+                }
                 None => {
                     let at = scratch_len;
                     scratch_len += need.max(1).next_multiple_of(256);
@@ -4031,6 +4203,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     compactable: stored_compactable,
                     compacted,
                     updated,
+                    cpu_blas_key,
                 },
             );
             descs.push((
@@ -4150,9 +4323,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        // Whether any build's scratch is the title's (its resource is not
-        // known here, so an inter-build barrier then stays global).
-        let title_scratch = build_memory.iter().any(|(at, ..)| at.is_ok());
+        // Whether any build's scratch is the title's without a resolved resource
+        // (always true when `VODKA_RTAS_OPT_V2=0`, so an inter-build barrier stays global).
         let mut batch = (descs.len() > 1).then(BuildBatch::default);
         for ((desc, k, slot), (at, scratch_size, result_size)) in descs.iter_mut().zip(build_memory) {
             desc.ScratchAccelerationStructureData = match at {
@@ -4168,7 +4340,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     scratch_size,
                 )
             }) {
-                l4.ResourceBarrier(&build_barriers(&build_resources, scratch.as_ref(), title_scratch));
+                l4.ResourceBarrier(&build_barriers_with_scratch(
+                    &build_resources,
+                    scratch.as_ref(),
+                    &title_scratch_resources,
+                    unresolved_title_scratch,
+                ));
             }
             let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s),
@@ -4288,9 +4465,11 @@ impl BuildBatch {
 #[cfg(test)]
 mod uav_barrier_tests {
     use super::{
-        BuildBatch, FastTraceMode, build_barriers, fast_trace_flags_with, rtas_opt_on, scoped_uav_barriers,
-        uav_barrier, uav_barriers_or_global,
+        BlasSkipCandidate, BuildBatch, ExistingBlasState, FastTraceMode, build_barriers, build_barriers_with_scratch,
+        can_skip_unchanged_blas, fast_trace_flags_with, parse_rtas_opt_v2, rtas_opt_on, rtas_opt_v2_on,
+        scoped_uav_barriers, uav_barrier, uav_barriers_or_global,
     };
+    use std::ffi::OsStr;
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD,
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE, D3D12_RESOURCE_BARRIER,
@@ -4348,6 +4527,92 @@ mod uav_barrier_tests {
         let no_scratch = build_barriers(&[], None, false);
         assert_eq!(no_scratch.len(), 1);
         assert!(is_global(&no_scratch[0]));
+        // With `build_barriers_with_scratch`, unresolved title scratch stays global,
+        // and empty known resources also fall back to global.
+        let unresolved = build_barriers_with_scratch(&[], None, &[], true);
+        assert_eq!(unresolved.len(), 1);
+        assert!(is_global(&unresolved[0]));
+        let resolved_empty = build_barriers_with_scratch(&[], None, &[], false);
+        assert_eq!(resolved_empty.len(), 1);
+        assert!(is_global(&resolved_empty[0]));
+    }
+
+    #[test]
+    fn rtas_opt_v2_env_parsing_and_default_off() {
+        if std::env::var_os("VODKA_RTAS_OPT_V2").is_none() {
+            assert!(!rtas_opt_v2_on());
+        }
+        assert!(!parse_rtas_opt_v2(None));
+        assert!(!parse_rtas_opt_v2(Some(OsStr::new(""))));
+        assert!(!parse_rtas_opt_v2(Some(OsStr::new("0"))));
+        assert!(!parse_rtas_opt_v2(Some(OsStr::new("true"))));
+        assert!(parse_rtas_opt_v2(Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn unchanged_blas_skip_is_strictly_conservative() {
+        let existing = ExistingBlasState {
+            top: false,
+            gpu: 0x1000_0000,
+            resource_raw: 0x1234,
+            build_flags: 0x5,
+            geom_sig: 0xdead_beef,
+            cpu_blas_key: Some(0xfeed_face),
+        };
+        let matching = BlasSkipCandidate {
+            top: false,
+            rehydrate: false,
+            has_post_asks: false,
+            gpu: 0x1000_0000,
+            resource_raw: 0x1234,
+            build_flags: 0x5,
+            geom_sig: 0xdead_beef,
+            cpu_blas_key: Some(0xfeed_face),
+        };
+
+        // Disabled by default (VODKA_RTAS_OPT_V2=0).
+        assert!(!can_skip_unchanged_blas(false, Some(existing), matching));
+        // Enabled + exact match -> eligible to skip.
+        assert!(can_skip_unchanged_blas(true, Some(existing), matching));
+
+        // Missing existing structure -> must build.
+        assert!(!can_skip_unchanged_blas(true, None, matching));
+        // TLAS -> never skip.
+        assert!(!can_skip_unchanged_blas(true, Some(existing), BlasSkipCandidate { top: true, ..matching }));
+        // Rehydrate -> never skip.
+        assert!(!can_skip_unchanged_blas(true, Some(existing), BlasSkipCandidate { rehydrate: true, ..matching }));
+        // Post-build compacted size requested -> never skip.
+        assert!(!can_skip_unchanged_blas(true, Some(existing), BlasSkipCandidate { has_post_asks: true, ..matching }));
+        // Unverified / GPU-written / unwatched input (`cpu_blas_key: None`) -> never skip.
+        assert!(!can_skip_unchanged_blas(true, Some(existing), BlasSkipCandidate { cpu_blas_key: None, ..matching }));
+        // Different epoch / transform / input key -> must build.
+        assert!(!can_skip_unchanged_blas(
+            true,
+            Some(existing),
+            BlasSkipCandidate { cpu_blas_key: Some(0x1111_2222), ..matching }
+        ));
+        // Different dest GPU VA or resource -> must build.
+        assert!(!can_skip_unchanged_blas(
+            true,
+            Some(existing),
+            BlasSkipCandidate { gpu: 0x2000_0000, ..matching }
+        ));
+        assert!(!can_skip_unchanged_blas(
+            true,
+            Some(existing),
+            BlasSkipCandidate { resource_raw: 0x5678, ..matching }
+        ));
+        // Different build flags or geometry signature -> must build.
+        assert!(!can_skip_unchanged_blas(
+            true,
+            Some(existing),
+            BlasSkipCandidate { build_flags: 0x1, ..matching }
+        ));
+        assert!(!can_skip_unchanged_blas(
+            true,
+            Some(existing),
+            BlasSkipCandidate { geom_sig: 0xcafe_babe, ..matching }
+        ));
     }
 }
 
@@ -4776,18 +5041,28 @@ fn uav_barriers_or_global<'a>(resources: impl IntoIterator<Item = &'a ID3D12Reso
 }
 
 /// The UAV barriers that must precede a build whose batch cannot overlap
-/// the builds before it: scoped to every build destination (and the
-/// layer's scratch) when those resources are all known; global when a
-/// build uses the title's scratch, whose resource is not known here.
+/// the builds before it: scoped to every build destination, the layer's
+/// scratch, and any resolved title scratch resources when all are known;
+/// global when a build uses an unresolved title scratch or no resource is known.
+fn build_barriers_with_scratch(
+    resources: &[ID3D12Resource],
+    scratch: Option<&ID3D12Resource>,
+    title_scratch_resources: &[ID3D12Resource],
+    unresolved_title_scratch: bool,
+) -> Vec<D3D12_RESOURCE_BARRIER> {
+    if unresolved_title_scratch {
+        return vec![uav_barrier()];
+    }
+    uav_barriers_or_global(resources.iter().chain(scratch).chain(title_scratch_resources.iter()))
+}
+
+#[cfg(test)]
 fn build_barriers(
     resources: &[ID3D12Resource],
     scratch: Option<&ID3D12Resource>,
     title_scratch: bool,
 ) -> Vec<D3D12_RESOURCE_BARRIER> {
-    if title_scratch {
-        return vec![uav_barrier()];
-    }
-    uav_barriers_or_global(resources.iter().chain(scratch))
+    build_barriers_with_scratch(resources, scratch, &[], title_scratch)
 }
 
 /// Adds `resource` to the distinct build destinations `resources`.
