@@ -133,6 +133,10 @@ def run(exe, cache, output, args):
         LARP_SKIP_INTRO="1", LARP_FRAME_RATE=str(args.frame_rate), LARP_NO_TEARING="1",
         LARP_VSYNC="0", LARP_HITCH_MS="1", LARP_LAZY_PIPELINES="1", NO_COLOR="1",
     )
+    if args.capture:
+        pictures = output / "frames"
+        pictures.mkdir()
+        env.update(LARP_CAPTURE=str(pictures), LARP_CAPTURE_WORLD="1", LARP_CAPTURE_WORLD_EVERY="1000000")
     command = [str(exe), "run", str(args.game), "--execute", "--console", "series-x"]
     with exe.open("rb") as binary:
         digest = hashlib.file_digest(binary, "sha256").hexdigest()
@@ -150,9 +154,13 @@ def run(exe, cache, output, args):
             process = subprocess.Popen(command, cwd=exe.parent, env=env, stdout=stdout, stderr=stderr)
             try:
                 deadline = time.monotonic() + args.limit
+                next_resource_check = time.monotonic() + 10
                 end = None
                 while process.poll() is None and time.monotonic() < deadline:
                     check_stop()
+                    if time.monotonic() >= next_resource_check:
+                        resources()
+                        next_resource_check = time.monotonic() + 10
                     for line in reader:
                         sample = frame(line)
                         if sample:
@@ -205,6 +213,7 @@ def main():
     parser.add_argument("--duration", type=int, default=45)
     parser.add_argument("--frame-rate", type=int, default=1000, help="requested title setting; verify pacing in stats.json")
     parser.add_argument("--cache-seed", type=Path, help="copy the same existing cache into each arm before warming")
+    parser.add_argument("--capture", action="store_true", help="save world screenshots in a single run")
     args = parser.parse_args()
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", args.tag):
         parser.error("tag must use letters, digits, underscore or hyphen")
@@ -212,6 +221,8 @@ def main():
         parser.error("invalid timing window or limit")
     if args.mode == "abba" and (args.reference is None or args.build.resolve() == args.reference.resolve()):
         parser.error("abba requires two distinct fixed executable paths")
+    if args.mode == "abba" and args.capture:
+        parser.error("use run for screenshot capture")
     specifications = {"a": args.build.resolve(strict=True)}
     if args.mode == "abba":
         specifications["b"] = args.reference.resolve(strict=True)
@@ -225,6 +236,9 @@ def main():
     output.mkdir(parents=True)
     if args.cache_seed:
         resources()
+        seed_size = sum(path.stat().st_size for path in args.cache_seed.rglob("*") if path.is_file())
+        if shutil.disk_usage(output).free < 12 * 2**30 + len(specifications) * seed_size:
+            raise RuntimeError("copying the cache seed would breach the 12 GiB disk floor")
         for arm in specifications:
             shutil.copytree(args.cache_seed, output / f"cache-{arm}")
     order = ("a", "b", "a", "b", "b", "a") if args.mode == "abba" else ("a",)
