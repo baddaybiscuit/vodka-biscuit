@@ -169,6 +169,160 @@ pub(crate) fn merge_submit_lists() -> bool {
     })
 }
 
+/// Default per-thread bound on held small lists for `VODKA_CHAIN_SMALL_LISTS=1`.
+const DEFAULT_CHAIN_SMALL_MAX: usize = 4;
+
+/// Parses `VODKA_CHAIN_SMALL_LISTS` (default off; enabled by `1`/`on`/`true`/`yes`).
+fn parse_chain_small_lists(raw: Option<&str>) -> bool {
+    parse_merge_submit_lists(raw)
+}
+
+/// Parses `VODKA_CHAIN_SMALL_MAX` (default 4; minimum 1).
+fn parse_chain_small_max(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(DEFAULT_CHAIN_SMALL_MAX)
+}
+
+/// Whether small thin-recorded lists (those closing inside their first chunk)
+/// are held per recording thread up to [`chain_small_max`] and merged at
+/// `ExecuteCommandLists` while large lists stay eagerly translated in parallel
+/// (`VODKA_CHAIN_SMALL_LISTS=1`, default off).
+pub(crate) fn chain_small() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = parse_chain_small_lists(std::env::var("VODKA_CHAIN_SMALL_LISTS").ok().as_deref());
+        if enabled {
+            tracing::info!(
+                max_held = chain_small_max(),
+                "VODKA_CHAIN_SMALL_LISTS=1: holding small lists for submit-time chaining"
+            );
+        }
+        enabled
+    })
+}
+
+/// Maximum number of small lists held per recording thread when
+/// `VODKA_CHAIN_SMALL_LISTS=1` (`VODKA_CHAIN_SMALL_MAX`, default 4).
+pub(crate) fn chain_small_max() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| parse_chain_small_max(std::env::var("VODKA_CHAIN_SMALL_MAX").ok().as_deref()))
+}
+
+struct ChainStats {
+    held: AtomicU64,
+    flushed_eager: AtomicU64,
+    merged_runs: AtomicU64,
+    merged_lists: AtomicU64,
+    submit_inline_us: AtomicU64,
+    last_report_ms: AtomicU64,
+}
+
+impl ChainStats {
+    const fn new() -> Self {
+        Self {
+            held: AtomicU64::new(0),
+            flushed_eager: AtomicU64::new(0),
+            merged_runs: AtomicU64::new(0),
+            merged_lists: AtomicU64::new(0),
+            submit_inline_us: AtomicU64::new(0),
+            last_report_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn record_submit(&self, runs: u64, lists: u64, inline_us: u64) {
+        self.merged_runs.fetch_add(runs, Relaxed);
+        self.merged_lists.fetch_add(lists, Relaxed);
+        self.submit_inline_us.fetch_add(inline_us, Relaxed);
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        let now_ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+        let prev = self.last_report_ms.load(Relaxed);
+        if now_ms.saturating_sub(prev) >= 5_000
+            && self.last_report_ms.compare_exchange(prev, now_ms, AcqRel, Relaxed).is_ok()
+        {
+            let held = self.held.swap(0, Relaxed);
+            let flushed_eager = self.flushed_eager.swap(0, Relaxed);
+            let merged_runs = self.merged_runs.swap(0, Relaxed);
+            let merged_lists = self.merged_lists.swap(0, Relaxed);
+            let submit_inline_us = self.submit_inline_us.swap(0, Relaxed);
+            tracing::info!(
+                held,
+                flushed_eager,
+                merged_runs,
+                merged_lists,
+                submit_inline_us,
+                "VODKA_CHAIN_SMALL_LISTS: 5s summary"
+            );
+        }
+    }
+}
+
+static CHAIN_STATS: ChainStats = ChainStats::new();
+
+thread_local! {
+    /// Small lists held back on this recording thread for submit-time chaining.
+    static HELD_SMALL: std::cell::RefCell<VecDeque<Arc<Recording>>> = const { std::cell::RefCell::new(VecDeque::new()) };
+}
+
+fn schedule_recording(recording: Arc<Recording>) {
+    // Not deferring: translated here, at once, as without the deferral
+    // ([`adapt`]). Not while this thread rewrites a global table: the
+    // translation would wait for the rewrite it is inside.
+    if !deferring() && !REWRITING.get() {
+        recording.run_guarded();
+        return;
+    }
+    held(&READY).push_back(recording);
+    WORK.notify_one();
+}
+
+fn flush_held_to_ready() -> usize {
+    let mut flushed = 0usize;
+    loop {
+        let next = HELD_SMALL.with(|h| h.borrow_mut().pop_front());
+        let Some(rec) = next else { break };
+        if rec.claim_unscheduled() {
+            CHAIN_STATS.flushed_eager.fetch_add(1, Relaxed);
+            flushed += 1;
+            schedule_recording(rec);
+        }
+    }
+    flushed
+}
+
+fn hold_small_recording(recording: Arc<Recording>, max_held: usize) {
+    CHAIN_STATS.held.fetch_add(1, Relaxed);
+    let overflow = HELD_SMALL.with(|h| {
+        let mut q = h.borrow_mut();
+        q.push_back(recording);
+        let mut evicted = Vec::new();
+        while q.len() > max_held {
+            if let Some(old) = q.pop_front() {
+                evicted.push(old);
+            }
+        }
+        evicted
+    });
+    for old in overflow {
+        if old.claim_unscheduled() {
+            CHAIN_STATS.flushed_eager.fetch_add(1, Relaxed);
+            schedule_recording(old);
+        }
+    }
+}
+
+fn drop_held_recording(recording: &Arc<Recording>) {
+    let removed = HELD_SMALL.with(|h| {
+        let mut q = h.borrow_mut();
+        let before = q.len();
+        q.retain(|r| !Arc::ptr_eq(r, recording));
+        q.len() != before
+    });
+    if removed && recording.claim_unscheduled() {
+        recording.run_guarded();
+    }
+}
+
 mod adapt;
 mod trace;
 use trace::RecordingTrace;
@@ -303,6 +457,9 @@ impl Front {
             && !self.submitted
         {
             recording.abandoned.store(true, Release);
+            if chain_small() {
+                drop_held_recording(&recording);
+            }
         }
         // Only this unfinished chunk is still ours. Handed-off chunks move
         // out of self.words and their uploads belong to the translator.
@@ -340,7 +497,7 @@ impl Front {
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.words.len() >= chunk() {
-            self.hand_over();
+            self.hand_over(false);
         }
     }
 
@@ -363,11 +520,15 @@ impl Front {
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
         if self.words.len() >= chunk() {
-            self.hand_over();
+            self.hand_over(false);
         }
     }
 
-    fn hand_over(&mut self) {
+    fn hand_over(&mut self, closing: bool) {
+        self.hand_over_with(closing, chain_small(), chain_small_max());
+    }
+
+    fn hand_over_with(&mut self, closing: bool, chain: bool, max_held: usize) {
         let Some(recording) = &self.recording else { return };
         if self.words.is_empty() {
             return;
@@ -376,6 +537,7 @@ impl Front {
         let words = std::mem::replace(&mut self.words, fresh);
         let refs = std::mem::take(&mut self.refs);
         let merge = merge_submit_lists();
+        let hold = chain && !merge && closing && recording.handed.load(Relaxed) == 0 && words.len() < chunk();
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push(words);
@@ -383,7 +545,7 @@ impl Front {
             if !refs.is_empty() {
                 inner.refs.extend(refs);
             }
-            if merge {
+            if merge || hold {
                 false
             } else {
                 let newly_scheduled = !std::mem::replace(&mut inner.scheduled, true);
@@ -393,20 +555,19 @@ impl Front {
                 newly_scheduled
             }
         };
+        if hold {
+            hold_small_recording(recording.clone(), max_held);
+            return;
+        }
+        if !closing && chain && !merge {
+            flush_held_to_ready();
+        }
         if !schedule {
             // A thread (of ours, or the title's) is on it and takes this
             // chunk too, in order.
             return;
         }
-        // Not deferring: translated here, at once, as without the deferral
-        // ([`adapt`]). Not while this thread rewrites a global table: the
-        // translation would wait for the rewrite it is inside.
-        if !deferring() && !REWRITING.get() {
-            recording.clone().run_guarded();
-            return;
-        }
-        held(&READY).push_back(recording.clone());
-        WORK.notify_one();
+        schedule_recording(recording.clone());
     }
 
     fn close(&mut self) {
@@ -415,7 +576,7 @@ impl Front {
         }
         self.put(CLOSE, &[]);
         self.closed = true;
-        self.hand_over();
+        self.hand_over(true);
     }
 }
 
@@ -572,13 +733,14 @@ struct MergeJob {
     kind: u32,
     recordings: Vec<Arc<Recording>>,
     merged_runs: std::sync::atomic::AtomicUsize,
+    merged_lists: std::sync::atomic::AtomicUsize,
     batch: Arc<MergeBatch>,
 }
 
 impl MergeJob {
     fn run(&self) {
         let _guard = BatchGuard(&self.batch);
-        let runs = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (runs, lists) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_merged_chunk(self.kind, &self.recordings)
         }))
         .unwrap_or_else(|_| {
@@ -588,6 +750,7 @@ impl MergeJob {
             crate::host::fail(format_args!("a thread that merges lists panicked"))
         });
         self.merged_runs.store(runs, Release);
+        self.merged_lists.store(lists, Release);
     }
 }
 
@@ -1159,11 +1322,12 @@ fn start() {
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
                 }
             }
+            let check_merge_jobs = merge_submit_lists();
             loop {
                 let work = {
                     let mut ready = held(&READY);
                     loop {
-                        if let Some(job) = held(&MERGE_JOBS).pop_front() {
+                        if check_merge_jobs && let Some(job) = held(&MERGE_JOBS).pop_front() {
                             break Err(job);
                         }
                         if let Some(r) = take_ready(&mut ready, SUBMITTING.load(Acquire) != 0) {
@@ -1226,11 +1390,11 @@ pub(crate) fn for_external(this: This) -> This {
         return this;
     }
     let front = front(this);
-    front.hand_over();
+    front.hand_over(false);
     let Some(recording) = front.recording.clone() else {
         return std::ptr::null();
     };
-    if merge_submit_lists() && recording.claim_unscheduled() {
+    if (merge_submit_lists() || chain_small()) && recording.claim_unscheduled() {
         recording.run_guarded();
     }
     recording.wait(false);
@@ -1323,8 +1487,9 @@ fn plan_merge_chunks(run_len: usize, mode: MergeChunksMode, workers: usize) -> V
 /// Replays `recordings` (all of `kind`) into a shared host `ID3D12GraphicsCommandList`,
 /// splitting only if a recording ends at a bottom-of-pipe value write (which
 /// requires a fence signal boundary in `Host::submit`).
-fn run_merged_chunk(kind: u32, recordings: &[Arc<Recording>]) -> usize {
+fn run_merged_chunk(kind: u32, recordings: &[Arc<Recording>]) -> (usize, usize) {
     let mut merged_runs = 0usize;
+    let mut merged_lists = 0usize;
     let end = recordings.len();
     let mut cur = 0;
     while cur < end {
@@ -1339,35 +1504,36 @@ fn run_merged_chunk(kind: u32, recordings: &[Arc<Recording>]) -> usize {
         let back = back_list(kind);
         head.run_merged_into(back, TranslateMode::MergedFirst, true);
         cur += 1;
-        let mut merged_any = false;
+        let mut run_lists = 1usize;
         while cur < end && !super::host_ends_at_write(back) {
             let rec = &recordings[cur];
             rec.run_merged_into(back, TranslateMode::MergedContinue, false);
-            merged_any = true;
+            run_lists += 1;
             cur += 1;
         }
         super::close_host_only(back);
-        if merged_any {
+        if run_lists >= 2 {
             merged_runs += 1;
+            merged_lists += run_lists;
         }
     }
-    merged_runs
+    (merged_runs, merged_lists)
 }
 
 /// Merges consecutive untranslated recordings of the same command-list kind in
 /// `slots` into host `ID3D12GraphicsCommandList`s.
 ///
-/// With `mode == MergeChunksMode::Off` (`VODKA_MERGE_SUBMIT_LISTS=1`), each
-/// consecutive run is merged into one host list inline. With
-/// `VODKA_MERGE_SUBMIT_CHUNKS=N|auto`, runs are split into balanced chunks and
-/// dispatched in parallel across Vodka's `larp-list-*` worker pool (with the
-/// calling thread also executing chunks inline), preserving exact submission
-/// order via `slots`.
+/// With `mode == MergeChunksMode::Off` (`VODKA_MERGE_SUBMIT_LISTS=1` or
+/// `VODKA_CHAIN_SMALL_LISTS=1`), each consecutive run is merged into one host
+/// list inline. With `VODKA_MERGE_SUBMIT_CHUNKS=N|auto`, runs are split into
+/// balanced chunks and dispatched in parallel across Vodka's `larp-list-*`
+/// worker pool (with the calling thread also executing chunks inline),
+/// preserving exact submission order via `slots`.
 fn merge_submitted_slots_with_mode(
     slots: &[Option<Arc<Recording>>],
     mode: MergeChunksMode,
     workers: usize,
-) -> usize {
+) -> (usize, usize) {
     let n = slots.len();
     let is_unique = |idx: usize, rec: &Arc<Recording>| {
         slots
@@ -1417,16 +1583,19 @@ fn merge_submitted_slots_with_mode(
     }
 
     let mut merged_runs = 0usize;
+    let mut merged_lists = 0usize;
     if chunks.len() <= 1 {
         for (kind, recs) in chunks {
-            merged_runs += run_merged_chunk(kind, &recs);
+            let (runs, lists) = run_merged_chunk(kind, &recs);
+            merged_runs += runs;
+            merged_lists += lists;
         }
         for rec in singletons {
             if rec.claim_unscheduled() {
                 rec.run_guarded();
             }
         }
-        return merged_runs;
+        return (merged_runs, merged_lists);
     }
 
     // Dispatch all but the first chunk to the `larp-list-*` worker pool, run
@@ -1439,6 +1608,7 @@ fn merge_submitted_slots_with_mode(
             kind,
             recordings,
             merged_runs: std::sync::atomic::AtomicUsize::new(0),
+            merged_lists: std::sync::atomic::AtomicUsize::new(0),
             batch: batch.clone(),
         }));
     }
@@ -1477,8 +1647,9 @@ fn merge_submitted_slots_with_mode(
     batch.wait();
     for job in &jobs {
         merged_runs += job.merged_runs.load(Acquire);
+        merged_lists += job.merged_lists.load(Acquire);
     }
-    merged_runs
+    (merged_runs, merged_lists)
 }
 
 /// Merges consecutive untranslated recordings of the same command-list kind in
@@ -1487,7 +1658,7 @@ fn merge_submitted_slots_with_mode(
 /// eliminates `m - 1` host command lists and their inter-list boundaries).
 #[cfg(test)]
 fn merge_submitted_slots(slots: &[Option<Arc<Recording>>]) -> usize {
-    merge_submitted_slots_with_mode(slots, MergeChunksMode::Off, 1)
+    merge_submitted_slots_with_mode(slots, MergeChunksMode::Off, 1).0
 }
 
 /// The lists of ours for the title lists of a submission, in order, each
@@ -1532,12 +1703,21 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
     }
     let closed_us = if threshold != 0 { thin_t0.elapsed().as_micros() as u64 } else { 0 };
-    if merge_submit_lists() && !pending.is_empty() {
-        merge_submitted_slots_with_mode(&slots, merge_submit_chunks(), threads());
+    let merge = merge_submit_lists();
+    let chain = chain_small();
+    if (merge || chain) && !pending.is_empty() {
+        let mode = if merge { merge_submit_chunks() } else { MergeChunksMode::Off };
+        let merge_t0 = chain.then(std::time::Instant::now);
+        let (runs, lists_merged) = merge_submitted_slots_with_mode(&slots, mode, threads());
         for rec in &pending {
             if !rec.done() && rec.claim_unscheduled() {
                 rec.run_guarded();
             }
+        }
+        if let Some(t0) = merge_t0 {
+            let us = t0.elapsed().as_micros() as u64;
+            inline_us += us;
+            CHAIN_STATS.record_submit(runs as u64, lists_merged as u64, us);
         }
         pending.retain(|r| !r.done());
     }
@@ -2848,8 +3028,8 @@ mod chunk_tests {
         // Reserve the job here so no global worker races either drain.
         held(&recording.inner).scheduled = true;
         let words = front.words.as_ptr();
-        front.hand_over();
-        front.hand_over();
+        front.hand_over(false);
+        front.hand_over(false);
         assert_eq!(recording.handed.load(Acquire), 1);
         assert!(recording.run(true).is_none());
         assert_eq!(recording.translated.load(Acquire), 1);
@@ -3000,7 +3180,7 @@ mod upload_tests {
         let this: This = (&raw mut *list).cast_const().cast();
         let place = super::allocate_upload(this, 64, 16);
         assert!(!place.is_null());
-        list.thin.hand_over();
+        list.thin.hand_over(false);
         drop(list);
         // No worker was scheduled. Only this drain can take the upload.
         assert!(recording.run(false).is_none());
@@ -3203,8 +3383,9 @@ mod upload_tests {
         // 10 consecutive direct lists with MaxPerList(4) -> 3 chunks: [0..4], [4..7], [7..10].
         let recs: Vec<Arc<Recording>> = (0..10).map(|_| make_unscheduled(0)).collect();
         let slots: Vec<Option<Arc<Recording>>> = recs.iter().cloned().map(Some).collect();
-        let runs = merge_submitted_slots_with_mode(&slots, MergeChunksMode::MaxPerList(4), 8);
+        let (runs, lists_merged) = merge_submitted_slots_with_mode(&slots, MergeChunksMode::MaxPerList(4), 8);
         assert_eq!(runs, 3, "10 lists with max_per_list=4 should produce 3 merged chunks");
+        assert_eq!(lists_merged, 10);
 
         let mut head_indices = Vec::new();
         for (idx, rec) in recs.iter().enumerate() {
@@ -3222,13 +3403,118 @@ mod upload_tests {
         // 8 consecutive direct lists with Auto and 4 workers -> 4 chunks: [0..2], [2..4], [4..6], [6..8].
         let auto_recs: Vec<Arc<Recording>> = (0..8).map(|_| make_unscheduled(0)).collect();
         let auto_slots: Vec<Option<Arc<Recording>>> = auto_recs.iter().cloned().map(Some).collect();
-        let auto_runs = merge_submitted_slots_with_mode(&auto_slots, MergeChunksMode::Auto, 4);
+        let (auto_runs, auto_lists) = merge_submitted_slots_with_mode(&auto_slots, MergeChunksMode::Auto, 4);
         assert_eq!(auto_runs, 4);
+        assert_eq!(auto_lists, 8);
         let auto_heads: Vec<usize> = auto_recs
             .iter()
             .enumerate()
             .filter_map(|(idx, r)| (!r.back().is_null()).then_some(idx))
             .collect();
         assert_eq!(auto_heads, vec![0, 2, 4, 6]);
+    }
+
+    #[test]
+    fn parse_chain_small_lists_and_max_defaults() {
+        assert!(!super::parse_chain_small_lists(None));
+        assert!(!super::parse_chain_small_lists(Some("0")));
+        assert!(!super::parse_chain_small_lists(Some("off")));
+        assert!(!super::parse_chain_small_lists(Some("false")));
+        assert!(super::parse_chain_small_lists(Some("1")));
+        assert!(super::parse_chain_small_lists(Some("on")));
+        assert!(super::parse_chain_small_lists(Some("true")));
+        assert!(super::parse_chain_small_lists(Some("YES")));
+
+        assert_eq!(super::parse_chain_small_max(None), super::DEFAULT_CHAIN_SMALL_MAX);
+        assert_eq!(super::parse_chain_small_max(Some("0")), super::DEFAULT_CHAIN_SMALL_MAX);
+        assert_eq!(super::parse_chain_small_max(Some("abc")), super::DEFAULT_CHAIN_SMALL_MAX);
+        assert_eq!(super::parse_chain_small_max(Some("2")), 2);
+        assert_eq!(super::parse_chain_small_max(Some("8")), 8);
+    }
+
+    #[test]
+    fn chain_small_holds_first_chunk_and_overflows_oldest() {
+        use std::sync::Arc;
+        // Clear thread-local HELD_SMALL before starting.
+        super::HELD_SMALL.with(|h| h.borrow_mut().clear());
+
+        let make_small = || {
+            let mut front = super::Front::default();
+            front.begin(0, std::ptr::null());
+            front.put(super::CLOSE, &[]);
+            front.closed = true;
+            let rec = front.recording.clone().unwrap();
+            front.hand_over_with(true, true, 2);
+            front.submitted = true;
+            rec
+        };
+
+        let r0 = make_small();
+        let r1 = make_small();
+        assert!(r0.can_merge(), "r0 should be held unscheduled");
+        assert!(r1.can_merge(), "r1 should be held unscheduled");
+        assert_eq!(super::HELD_SMALL.with(|h| h.borrow().len()), 2);
+
+        // 3rd small list with K=2 overflows r0 to READY.
+        let r2 = make_small();
+        assert!(!r0.can_merge(), "r0 should have been evicted and scheduled");
+        assert!(r1.can_merge(), "r1 should remain held");
+        assert!(r2.can_merge(), "r2 should be held");
+        assert_eq!(super::HELD_SMALL.with(|h| h.borrow().len()), 2);
+
+        // Remove r0 from READY so we leave global state clean.
+        super::held(&super::READY).retain(|r| !Arc::ptr_eq(r, &r0));
+        // Merge r1 and r2 together via merge_submitted_slots_with_mode.
+        let slots = vec![Some(r1.clone()), Some(r2.clone())];
+        let (runs, lists_merged) = super::merge_submitted_slots_with_mode(&slots, super::MergeChunksMode::Off, 1);
+        assert_eq!(runs, 1);
+        assert_eq!(lists_merged, 2);
+        assert!(r1.done() && r2.done());
+        assert!(!r1.back().is_null() && r2.back().is_null());
+
+        super::HELD_SMALL.with(|h| h.borrow_mut().clear());
+    }
+
+    #[test]
+    fn chain_small_large_chunk_flushes_held_and_drop_cleans_up() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering::Release;
+        super::HELD_SMALL.with(|h| h.borrow_mut().clear());
+
+        let mut f0 = super::Front::default();
+        f0.begin(0, std::ptr::null());
+        f0.put(super::CLOSE, &[]);
+        f0.closed = true;
+        let r0 = f0.recording.clone().unwrap();
+        f0.hand_over_with(true, true, 4);
+        f0.submitted = true;
+
+        let mut f1 = super::Front::default();
+        f1.begin(0, std::ptr::null());
+        f1.put(super::CLOSE, &[]);
+        f1.closed = true;
+        let r1 = f1.recording.clone().unwrap();
+        f1.hand_over_with(true, true, 4);
+        assert_eq!(super::HELD_SMALL.with(|h| h.borrow().len()), 2);
+
+        // Dropping an unsubmitted held recording removes it from HELD_SMALL and drains it.
+        r1.abandoned.store(true, Release);
+        super::drop_held_recording(&r1);
+        assert_eq!(super::HELD_SMALL.with(|h| h.borrow().len()), 1);
+        assert!(r1.done());
+
+        // Non-closing hand_over (large list) flushes remaining HELD_SMALL to READY.
+        let mut f_large = super::Front::default();
+        f_large.begin(0, std::ptr::null());
+        let r_large = f_large.recording.clone().unwrap();
+        f_large.hand_over_with(false, true, 4);
+        f_large.submitted = true;
+
+        assert_eq!(super::HELD_SMALL.with(|h| h.borrow().len()), 0);
+        assert!(!r0.can_merge(), "r0 should be flushed to READY when large list hands over");
+        assert!(!r_large.can_merge(), "large list should be scheduled eagerly");
+
+        // Clean up READY.
+        super::held(&super::READY).retain(|r| !Arc::ptr_eq(r, &r0) && !Arc::ptr_eq(r, &r_large));
     }
 }

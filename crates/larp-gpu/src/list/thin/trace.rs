@@ -245,7 +245,7 @@ mod tests {
             inner.trace = Some(Arc::default());
             inner.scheduled = true;
         }
-        front.hand_over();
+        front.hand_over(false);
         assert!(r.run(true).is_none());
         held(&r.inner).scheduled = true;
         front.close();
