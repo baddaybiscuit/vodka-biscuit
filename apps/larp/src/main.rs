@@ -16,6 +16,7 @@ mod pieces;
 mod run;
 mod shader;
 mod subrender;
+mod title_clock;
 mod translate;
 mod weather;
 
