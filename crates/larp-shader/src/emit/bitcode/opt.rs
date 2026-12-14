@@ -65,6 +65,27 @@ use crate::emit::shader::{
 mod amd_branches;
 use amd_branches::AmdBranches;
 
+#[cfg(test)]
+thread_local! {
+    static TEST_VGPR_LICM_CAP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VODKA_VGPR_LICM_CAP=1`: avoids hoisting cheap single-cycle integer ALU / casts out of
+/// large (>100-inst) loops in `hoist_loop_invariant` to reduce live-range VGPR pressure on
+/// high-VGPR shaders. Default off; included in `crate::SWITCHES`.
+pub(crate) fn vgpr_licm_cap() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_VGPR_LICM_CAP.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VODKA_VGPR_LICM_CAP")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"))
+    })
+}
+
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
 /// Constants folded, identities removed.
@@ -6178,6 +6199,7 @@ impl Module {
     /// cbuffer/immutable-table loads, invariant address arithmetic) out of
     /// natural loops into their single unconditional preheader.
     fn hoist_loop_invariant(&mut self) -> bool {
+        let licm_cap = vgpr_licm_cap();
         let n = self.blocks.len();
         if n == 0 {
             return false;
@@ -6246,13 +6268,35 @@ impl Module {
                     .copied()
                     .filter(|&b| in_loop[b])
                     .collect();
+                let large_loop = licm_cap
+                    && loop_blocks
+                        .iter()
+                        .map(|&b| self.blocks[b].body.len())
+                        .sum::<usize>()
+                        > 100;
                 let mut hoisted = Vec::new();
                 for &b in &loop_blocks {
                     let in_header = b == h;
                     let body = std::mem::take(&mut self.blocks[b].body);
                     let mut keep = Vec::with_capacity(body.len());
                     for id in body {
-                        if self.is_hoistable_pure(&effects, id, in_header)
+                        let skip_cheap_alu = large_loop
+                            && matches!(
+                                &self.insts[id as usize].op,
+                                Op::Bin(
+                                    Bin::Add
+                                        | Bin::Sub
+                                        | Bin::Shl
+                                        | Bin::LShr
+                                        | Bin::AShr
+                                        | Bin::And
+                                        | Bin::Or
+                                        | Bin::Xor,
+                                    ..
+                                ) | Op::Cast(..)
+                            );
+                        if !skip_cheap_alu
+                            && self.is_hoistable_pure(&effects, id, in_header)
                             && self.operands_outside_loop(
                                 &def_block,
                                 &in_loop,

@@ -501,6 +501,40 @@ pub fn classifier_uint() -> bool {
     asked.unwrap_or_else(super::host_is_amd)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_GLOBAL_WAVE64_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VODKA_GLOBAL_WAVE64_OPT=1`: promotes the verified safe Wave64-on-Wave32 barrier-elision
+/// passes (`alike`, `made`, `BATCHED_LANE_READS` with 32 KiB LDS budget guard, and atomic-only
+/// LDS phase barrier elision in `lds_left_out`) from per-hash whitelists to all Wave64 compute
+/// shaders. Default off; included in `crate::SWITCHES` so the shader cache keys on it.
+pub fn global_wave64_opt() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_GLOBAL_WAVE64_OPT.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VODKA_GLOBAL_WAVE64_OPT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"))
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn with_global_wave64_opt<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_GLOBAL_WAVE64_OPT.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_GLOBAL_WAVE64_OPT.replace(Some(on)));
+    f()
+}
+
 fn classifier_flags(hash: u64, enabled: bool) -> Option<(u8, u32)> {
     (enabled && matches!(hash, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
         .then_some((4, 480))
@@ -1024,5 +1058,28 @@ mod tiled_shadow_tests {
             assert_eq!(super::rule_of(h), None, "{h:016x}");
             assert!(stripped_gone_of(h), "missing guarded form: {h:016x}");
         }
+    }
+}
+
+#[cfg(test)]
+mod global_wave64_opt_tests {
+    use super::{global_wave64_opt, lowering_of, with_global_wave64_opt};
+
+    #[test]
+    fn global_wave64_opt_default_off_and_cache_keyed() {
+        assert!(!global_wave64_opt());
+        assert!(crate::SWITCHES.contains(&"VODKA_GLOBAL_WAVE64_OPT"));
+        assert!(crate::SWITCHES.contains(&"VODKA_VGPR_LICM_CAP"));
+
+        with_global_wave64_opt(true, || {
+            assert!(global_wave64_opt());
+        });
+        assert!(!global_wave64_opt());
+
+        // Non-whitelisted hash stays untouched in per-hash lowering table.
+        let l = lowering_of(0x1234_5678_9abc_def0);
+        assert!(!l.alike);
+        assert!(!l.batch);
+        assert!(l.own_barriers.is_none());
     }
 }
