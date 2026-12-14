@@ -7533,11 +7533,39 @@ impl<'a> Lower<'a> {
         self.s
             .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
         self.mesh_counted(e);
-        self.mesh_pre_cull(mesh, p, false);
+        if !self.can_skip_mesh_pre_cull(mesh, 0) {
+            self.mesh_pre_cull(mesh, p, false);
+        }
         if self.mesh_mode.counts() && self.mesh_plan.is_none() {
             self.mesh_fallback_group();
         }
         Ok(())
+    }
+
+    /// `VODKA_MESH_OPT=1`: whether `mesh_pre_cull` is provably redundant from
+    /// IR block `start_block` onward because every lane `flat < p` is
+    /// guaranteed to execute an unconditional `Target::Primitive` export
+    /// (`emitIndices`) on every path to exit.
+    pub(super) fn can_skip_mesh_pre_cull(&self, mesh: super::shader::Mesh, start_block: usize) -> bool {
+        if !super::meshexact::mesh_opt() {
+            return false;
+        }
+        let threads = self.s.threads.map_or(0, |t| t[0]);
+        if mesh.max_primitives > threads {
+            return false;
+        }
+        let prim_blocks: HashSet<usize> = self
+            .exports
+            .iter()
+            .filter_map(|(&(b, i), e)| {
+                (e.target == Target::Primitive
+                    && self.inner.get(b).copied().flatten().is_none()
+                    && self.all_lanes(b)
+                    && self.x.st.guards[b][i].is_none())
+                .then_some(b)
+            })
+            .collect();
+        super::meshexact::can_skip_pre_cull(self.x.p, start_block, &prim_blocks)
     }
 
     /// Mesh: the culls of every primitive of the declared count before any

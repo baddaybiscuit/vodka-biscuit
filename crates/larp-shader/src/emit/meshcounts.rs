@@ -12,7 +12,7 @@
 //!   exact form as well and compares the two.
 
 use super::super::bitcode::{Attr, Bin, Cast, Term, V, pred};
-use super::super::meshexact::{self, MeshExact, Shape};
+use super::super::meshexact::{self, Count, MeshExact, Shape};
 use super::super::shader::{MESH_REPORT_BUCKETS, MESH_REPORT_DWORDS, flags, mesh_report_cell as cell};
 use super::{Lower, Lowered, Parts, Why};
 
@@ -61,10 +61,11 @@ impl Lower<'_> {
     pub(super) fn mesh_counts_at(&mut self) -> Result<(), Why> {
         let Some(plan) = self.mesh_plan else { return Ok(()) };
         let mesh = self.s.mesh.ok_or("mesh counts outside a mesh program")?;
-        let counts = match (self.i32_of(plan.vertices), self.i32_of(plan.primitives)) {
-            (Ok(v), Ok(p)) => Some((v, p)),
-            _ => None,
+        let resolve = |s: &mut Self, count: Count| match count {
+            Count::Value(v) => s.i32_of(v).ok(),
+            Count::Const(k) => Some(s.s.m.i32(k)),
         };
+        let counts = resolve(self, plan.vertices).zip(resolve(self, plan.primitives));
         let Some((vr, pr)) = counts else {
             // No value to take: the maxima, as without the switch (the call here
             // with mode 1, where the entry block has none).
@@ -76,7 +77,9 @@ impl Lower<'_> {
                 let c = self.cur;
                 self.s.op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
                 self.mesh_counted(c);
-                self.mesh_pre_cull(mesh, p, false);
+                if !self.can_skip_mesh_pre_cull(mesh, plan.block) {
+                    self.mesh_pre_cull(mesh, p, false);
+                }
             } else if self.mesh_mode.counts() {
                 self.mesh_fallback_group();
             }
@@ -95,7 +98,9 @@ impl Lower<'_> {
                 self.s.op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
                 self.mesh_counted(c);
                 // the culls of the primitives below the count, before any lane exports its own
-                self.mesh_pre_cull(mesh, p, true);
+                if !self.can_skip_mesh_pre_cull(mesh, plan.block) {
+                    self.mesh_pre_cull(mesh, p, true);
+                }
             }
             MeshExact::Report | MeshExact::Verify => {
                 let verify = self.mesh_mode == MeshExact::Verify;
