@@ -54,6 +54,56 @@ use larp_game::subrender::{Act, By, Fill, Subrender, Table};
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
 
+/// The title's built-in context-track slot capacity (render thread + 5 workers × 2 = 11 <= 12).
+const BUILT_CONTEXT_SLOTS: usize = 12;
+
+/// Number of context-track slots required for `threads` recording workers.
+/// With title async compute enabled, each worker needs both a graphics and an
+/// async-compute context (`1 + 2 * threads`); without it, `1 + threads`.
+fn contexts_needed(threads: usize, async_compute: bool) -> usize {
+    if async_compute {
+        1 + threads.saturating_mul(2)
+    } else {
+        1 + threads
+    }
+}
+
+/// Whether title async compute can safely remain enabled for `threads` workers.
+fn can_keep_async_compute(threads: usize, has_relocation_table: bool) -> bool {
+    contexts_needed(threads, true) <= BUILT_CONTEXT_SLOTS || has_relocation_table
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
+/// Default-off `VODKA_ASYNC_8W=1`: request keeping title async compute enabled
+/// alongside >5 recording threads when the 12-slot context-track table can be
+/// safely relocated.
+fn async_8w_enabled() -> bool {
+    env_flag("VODKA_ASYNC_8W")
+}
+
+/// Default-off `VODKA_SUBRENDER_SMART_THREADS=1`: choose recording thread count
+/// from logical CPU count when `LARP_SUBRENDER_WORKERS` is unset, avoiding
+/// oversubscription on 6C/12T and smaller CPUs.
+fn smart_threads_enabled() -> bool {
+    env_flag("VODKA_SUBRENDER_SMART_THREADS")
+}
+
+/// Recommended recording worker count for a given logical CPU count.
+fn smart_worker_count(logical_cpus: usize, most: usize) -> usize {
+    let target = match logical_cpus {
+        0..=8 => BUILT,
+        9..=12 => 6,
+        _ => 8,
+    };
+    target.clamp(BUILT, most)
+}
+
 struct Live {
     table: &'static Subrender,
     base: usize,
@@ -277,6 +327,29 @@ mod tests {
         // SAFETY: the same view was refreshed by shadow_view.
         assert_eq!(unsafe { (view as *const [u8; 32]).read() }, replacement);
         assert_ne!(shadow_view(row, (BUILT + 1) * 16, 0), view);
+    }
+
+    #[test]
+    fn context_slot_math_and_async_8w_safety_gate() {
+        assert_eq!(contexts_needed(5, true), 11);
+        assert_eq!(contexts_needed(6, true), 13);
+        assert_eq!(contexts_needed(8, true), 17);
+        assert_eq!(contexts_needed(8, false), 9);
+
+        assert!(can_keep_async_compute(5, false));
+        assert!(!can_keep_async_compute(6, false));
+        assert!(!can_keep_async_compute(8, false));
+        assert!(can_keep_async_compute(8, true));
+    }
+
+    #[test]
+    fn smart_worker_count_avoids_oversubscription() {
+        assert_eq!(smart_worker_count(4, 8), 5);
+        assert_eq!(smart_worker_count(8, 8), 5);
+        assert_eq!(smart_worker_count(12, 8), 6);
+        assert_eq!(smart_worker_count(16, 8), 8);
+        assert_eq!(smart_worker_count(24, 8), 8);
+        assert_eq!(smart_worker_count(16, 6), 6);
     }
 }
 
@@ -741,9 +814,17 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
+/// `LARP_SUBRENDER_WORKERS` asks for, else smart-threads if enabled, else `most`.
 fn asked(most: usize) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
+        if smart_threads_enabled() {
+            let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
+            let chosen = smart_worker_count(logical, most);
+            tracing::info!(
+                "recording threads: VODKA_SUBRENDER_SMART_THREADS=1 picked {chosen} workers for {logical} logical CPUs"
+            );
+            return (chosen > BUILT).then_some(chosen);
+        }
         return (most > BUILT).then_some(most);
     };
     match text.trim().parse::<usize>() {
@@ -809,17 +890,35 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         }
     }
 
-    match place(s, base, tls, threads) {
-        Ok(replayed) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
-        ),
+    let keep_async_compute = if async_8w_enabled() {
+        if can_keep_async_compute(threads, s.context_track_table.is_some()) {
+            true
+        } else {
+            let needed = contexts_needed(threads, true);
+            tracing::warn!(
+                "recording threads: VODKA_ASYNC_8W=1 requested for {threads} workers (needs {needed} context-track slots > {BUILT_CONTEXT_SLOTS}), \
+                 but context_track_table RVAs are not populated for this build; keeping async compute off for safety"
+            );
+            false
+        }
+    } else {
+        false
+    };
+
+    match place(s, base, tls, threads, keep_async_compute) {
+        Ok(replayed) => {
+            let async_state = if keep_async_compute { "on (VODKA_ASYNC_8W=1)" } else { "off" };
+            tracing::info!(
+                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute {async_state}"
+            );
+        }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
 }
 
 /// Steps 3 to 5, the count last: with any of them missing the title keeps
 /// its five threads.
-fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result<usize, String> {
+fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize, keep_async_compute: bool) -> Result<usize, String> {
     // SAFETY (every call below): the table is for this exact image (its
     // hash), mapped at `base`; each patch compares the bytes it replaces,
     // each detour decodes the function it is placed in, and no title code
@@ -921,7 +1020,9 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    if !keep_async_compute {
+        patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    }
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
 }

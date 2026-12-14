@@ -12649,6 +12649,12 @@ impl HostList {
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
         let write = wanted & WRITE_STATES != 0;
         self.note_gpu_commands(|| !write);
+        if write && lazy_depth_twins_on() && self.has_dirty(DIRTY_SYNCED_TWIN) {
+            self.lazy_twins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .on_use(copy.texture.as_raw() as usize, wanted);
+        }
         let legal = legal_for(copy.flags(), wanted);
         let copy_ptr = std::sync::Arc::as_ptr(copy) as usize;
         let cacheable = !cfg!(feature = "diagnostics") && copy.rest().is_none() && !crate::copyback::writes(legal);
@@ -18011,6 +18017,15 @@ impl LazyTwinCache {
         self.entries.retain(|e| e.sync.depth != depth);
     }
 
+    /// Invalidates cached ranges for a texture written via `HostList::uses`
+    /// (e.g. `ClearDepthStencilView`, depth-writing draws, `COPY_DEST`),
+    /// even when the entry was marked outside `UNORDERED_ACCESS`.
+    fn on_use(&mut self, depth: usize, wanted: u32) {
+        if wanted & WRITE_STATES != 0 {
+            self.invalidate_depth(depth);
+        }
+    }
+
     fn clear(&mut self) {
         self.entries.clear();
     }
@@ -18179,6 +18194,31 @@ mod group_plan_tests {
         cache.record(a, false);
         cache.invalidate_depth(a.depth);
         assert!(!cache.skip_copy(a, true));
+    }
+
+    #[test]
+    fn lazy_depth_twins_depth_clear_invalidates_outside_uav() {
+        const DEPTH_WRITE: u32 = 0x10;
+        const DEPTH_READ: u32 = 0x20;
+        let whole = crate::barriers::WHOLE;
+        let shape = [1, 1, 1];
+        let a = TwinSync::for_copy(10, 20, whole, shape, false).unwrap();
+        let b = TwinSync::for_copy(30, 40, whole, shape, false).unwrap();
+
+        let mut cache = LazyTwinCache::default();
+        // Leave UAV for DEPTH_WRITE: twin_out establishes fresh !in_uav entries.
+        cache.record(a, false);
+        cache.record(b, false);
+
+        // Read-only depth use does not invalidate A.
+        cache.on_use(a.depth, DEPTH_READ);
+        assert!(cache.skip_copy(a, false));
+
+        // ClearDepthStencilView / depth-write use in DEPTH_WRITE (no barrier)
+        // must invalidate A even though A is !in_uav, while preserving B.
+        cache.on_use(a.depth, DEPTH_WRITE);
+        assert!(!cache.skip_copy(a, true));
+        assert!(cache.skip_copy(b, true));
     }
 
     #[test]

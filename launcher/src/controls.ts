@@ -218,6 +218,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'turboPreset',
+    label: 'vodka-biscuit Turbo Preset',
+    description: 'Enables the verified vodka-biscuit optimization preset (uncapped FPS, 5 subrender workers, direct allocators, fast waits, and barrier/RTAS/mesh/wave64 opts).',
+    control: 'toggle',
+  },
+  {
     key: 'asyncCompute',
     label: 'Async Compute Queue',
     description: 'Can improve smoothness. Turn off if your graphics driver crashes.',
@@ -508,6 +514,7 @@ export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir'
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
 export const advancedEngineFields: string[] = [
+  'turboPreset',
   'dlssPreset',
   'dlssInt8',
   'upscaler_sharpener',

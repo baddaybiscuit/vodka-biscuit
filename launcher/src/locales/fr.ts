@@ -1,6 +1,8 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "vodka-biscuit Turbo Preset": "Préréglage Turbo vodka-biscuit",
+  "Enables the verified vodka-biscuit optimization preset (uncapped FPS, 5 subrender workers, direct allocators, fast waits, and barrier/RTAS/mesh/wave64 opts).": "Active le préréglage d'optimisation vérifié de vodka-biscuit (FPS débridés, 5 threads de sous-rendu, allocateurs directs, attentes rapides et optimisations barrier/RTAS/mesh/wave64).",
   "Automatic controller layout": "Configuration automatique de la manette",
   "Match on-foot keyboard controls to the in-game controller layout. Turn off to use your button bindings directly.": "Adapte les touches du clavier à pied à la configuration de la manette dans le jeu. Désactivez cette option pour utiliser directement vos raccourcis.",
   "Bindings changed on disk. Your edit was not saved. Reload and try again.": "Les commandes ont été modifiées sur le disque. Votre modification n’a pas été enregistrée. Rechargez les commandes et réessayez.",

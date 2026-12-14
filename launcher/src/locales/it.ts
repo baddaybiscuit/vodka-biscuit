@@ -1,4 +1,6 @@
 export default {
+  "vodka-biscuit Turbo Preset": "Preset Turbo vodka-biscuit",
+  "Enables the verified vodka-biscuit optimization preset (uncapped FPS, 5 subrender workers, direct allocators, fast waits, and barrier/RTAS/mesh/wave64 opts).": "Attiva il preset di ottimizzazione verificato di vodka-biscuit (FPS sbloccati, 5 worker di subrender, allocatori diretti, attese rapide e ottimizzazioni barrier/RTAS/mesh/wave64).",
   "Automatic controller layout": "Layout automatico del controller",
   "Match on-foot keyboard controls to the in-game controller layout. Turn off to use your button bindings directly.": "Adatta i comandi da tastiera a piedi al layout del controller nel gioco. Disattiva per usare direttamente le tue assegnazioni.",
   "Bindings changed on disk. Your edit was not saved. Reload and try again.": "Le assegnazioni dei tasti sono cambiate sul disco. La modifica non è stata salvata. Ricarica le assegnazioni e riprova.",

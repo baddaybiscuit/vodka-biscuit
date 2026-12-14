@@ -223,6 +223,19 @@ pub struct Subrender {
     pub index_at: usize,
     /// The index bytes of the threads that can be added, in order.
     pub added: &'static [u8],
+    /// Optional relocation metadata for the title's 12-slot context-track
+    /// table so `VODKA_ASYNC_8W=1` can keep `g_rdev_async_compute_enabled_q=1`
+    /// with 6..=8 recording threads (`1 + 2 * threads` contexts).
+    ///
+    /// Missing RVAs required from Ghidra before this can be populated:
+    /// 1. The 12-slot context-track table base RVA, element stride, and RIP-relative
+    ///    reference count (`Table` entry for `move_data`).
+    /// 2. All consumers of the byte-wide queue-slot mask at `title+0x75DDB7C`
+    ///    (initialized at `context_slots` `title+0x247_0CE4`) to verify whether
+    ///    async-compute contexts also allocate a bit from that mask (requiring
+    ///    u8 -> u32 widening) or only from the 12-slot context-track table.
+    /// 3. The `ctx+0x12300` slot-allocator bounds check (`cmp ..., 12`).
+    pub context_track_table: Option<Table>,
 }
 
 use crate::mips::CallSite;
@@ -328,4 +341,5 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
     // and of six lie back to back: two index bytes 5, 6, 7, 10, 12 or 14
     // apart would share an element.
     added: &[21, 22, 23, 24, 25],
+    context_track_table: None,
 };
