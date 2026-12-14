@@ -1810,6 +1810,11 @@ pub(super) fn branches_around_of(
     if super::by_hash::current_lowering().alike {
         return super::alike::find(p, st, &res.waterfall.reads)?.branches_around(p, st, needs);
     }
+    if super::by_hash::global_wave64_opt()
+        && let Some(a) = super::alike::find(p, st, &res.waterfall.reads)
+    {
+        return a.branches_around(p, st, needs);
+    }
     branches_around(st, needs)
 }
 
@@ -2638,6 +2643,11 @@ struct LdsLeft {
 #[derive(PartialEq)]
 enum LdsUse {
     Read,
+    /// A commutative non-returning LDS atomic (`ds_add_u32`, `ds_or_b32`, `ds_and_b32`,
+    /// `ds_xor_b32`, `ds_min_i32`, `ds_min_u32`, `ds_max_i32`, `ds_max_u32`). Two such
+    /// atomics with no intervening non-atomic read or write need no synthetic group barrier
+    /// between them when `VODKA_GLOBAL_WAVE64_OPT=1`.
+    CommutativeAtomic,
     Write,
     /// The program's own `s_barrier`.
     Barrier,
@@ -2650,6 +2660,21 @@ fn lds_use(inst: &Inst) -> LdsUse {
         Fields::Ds { .. } if name.starts_with("ds_swizzle") || name.contains("permute") => LdsUse::None,
         // (as `lds_meetings` and `Lower::inst` tell them)
         Fields::Ds { .. } if name.starts_with("ds_read") => LdsUse::Read,
+        Fields::Ds { .. }
+            if matches!(
+                name,
+                "ds_add_u32"
+                    | "ds_or_b32"
+                    | "ds_and_b32"
+                    | "ds_xor_b32"
+                    | "ds_min_i32"
+                    | "ds_min_u32"
+                    | "ds_max_i32"
+                    | "ds_max_u32"
+            ) =>
+        {
+            LdsUse::CommutativeAtomic
+        }
         Fields::Ds { .. } => LdsUse::Write,
         // (a load into LDS, which the lowering refuses: taken to write all the same)
         Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. } => LdsUse::Write,
@@ -2689,50 +2714,86 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
             LaneExit::End | LaneExit::Indirect => Vec::new(),
         }
     };
-    // Through block `b` entered with `dirty` (a write may lie after the last meeting kept): the
-    // state at its exit; with `left`, the meetings left out on the way are noted.
-    let walk = |b: usize, mut dirty: bool, mut left: Option<&mut LdsLeft>| -> bool {
+    // Through block `b` entered with `(dirty_write, dirty_non_atomic)`:
+    // - `dirty_write`: any write or atomic may lie after the last meeting kept.
+    // - `dirty_non_atomic`: a non-atomic read or write may lie after the last meeting kept
+    //   (used when `VODKA_GLOBAL_WAVE64_OPT=1` to elide barriers between commutative
+    //   non-returning atomics in atomic-only LDS phases).
+    let atomic_elide = super::by_hash::global_wave64_opt();
+    let walk = |b: usize, (mut dirty_write, mut dirty_non_atomic): (bool, bool), mut left: Option<&mut LdsLeft>| -> (bool, bool) {
         let m = meet_at(b);
         if m.start {
-            if !dirty && let Some(l) = left.as_deref_mut() {
+            if !dirty_write && let Some(l) = left.as_deref_mut() {
                 l.start[b] = true;
             }
-            dirty = false;
+            dirty_write = false;
+            dirty_non_atomic = false;
         }
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
             let lowered = !inside[b].contains(&i);
             match lds_use(inst) {
-                LdsUse::Write => dirty = true,
-                LdsUse::Read if lowered && own(b) => {
-                    if !dirty && let Some(l) = left.as_deref_mut() {
+                LdsUse::Write => {
+                    dirty_write = true;
+                    dirty_non_atomic = true;
+                }
+                LdsUse::CommutativeAtomic if atomic_elide && lowered && own(b) => {
+                    if !dirty_non_atomic && let Some(l) = left.as_deref_mut() {
                         l.reads.insert((b, i));
                     }
-                    dirty = false;
+                    // If `dirty_non_atomic` was true, a barrier is emitted here, clearing
+                    // `dirty_non_atomic`; either way, after this atomic only atomics have
+                    // run since the last barrier, and `dirty_write` is true so any later
+                    // read will still get its barrier.
+                    dirty_write = true;
+                    dirty_non_atomic = false;
                 }
-                LdsUse::Barrier if lowered && all[b] => dirty = false,
+                LdsUse::CommutativeAtomic => {
+                    dirty_write = true;
+                    dirty_non_atomic = true;
+                }
+                LdsUse::Read if lowered && own(b) => {
+                    if !dirty_write && let Some(l) = left.as_deref_mut() {
+                        l.reads.insert((b, i));
+                    }
+                    dirty_write = false;
+                    dirty_non_atomic = true;
+                }
+                LdsUse::Barrier if lowered && all[b] => {
+                    dirty_write = false;
+                    dirty_non_atomic = false;
+                }
                 _ => {}
             }
         }
         if m.exit {
-            if !dirty && !m.exit_writes && let Some(l) = left.as_deref_mut() {
+            if !dirty_write && !m.exit_writes && let Some(l) = left.as_deref_mut() {
                 l.exit[b] = true;
             }
-            dirty = false;
+            dirty_write = false;
+            dirty_non_atomic = false;
         }
-        dirty
+        (dirty_write, dirty_non_atomic)
     };
     // to the fixpoint: a block's entry is dirty if the exit of a block before it is
-    let mut dirty_in = vec![false; n];
+    let mut dirty_in = vec![(false, false); n];
     loop {
         let mut changed = false;
         for b in 0..n {
-            if !walk(b, dirty_in[b], None) {
+            let (out_w, out_na) = walk(b, dirty_in[b], None);
+            if !out_w && !out_na {
                 continue;
             }
             for t in succ(b) {
-                if t < n && !dirty_in[t] {
-                    dirty_in[t] = true;
-                    changed = true;
+                if t < n {
+                    let (ref mut in_w, ref mut in_na) = dirty_in[t];
+                    if out_w && !*in_w {
+                        *in_w = true;
+                        changed = true;
+                    }
+                    if out_na && !*in_na {
+                        *in_na = true;
+                        changed = true;
+                    }
                 }
             }
         }
@@ -3573,7 +3634,7 @@ impl<'a> Lower<'a> {
                         matches!(i.fields, Fields::Ds { .. })
                             && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
                     };
-                    if super::by_hash::current_lowering().alike {
+                    if super::by_hash::current_lowering().alike || super::by_hash::global_wave64_opt() {
                         alike = super::alike::find(p, x.st, &x.res.waterfall.reads);
                     }
                     let every = match &alike {
@@ -3652,9 +3713,11 @@ impl<'a> Lower<'a> {
                                 if !own_barriers {
                                     s.lds_dwords += 2 * group.div_ceil(64);
                                 }
-                                // by hash: a dword for each lane read of the block that has
-                                // the most, per console wave
-                                if super::by_hash::current_lowering().batch && group > 32 {
+                                // by hash (or globally under VODKA_GLOBAL_WAVE64_OPT=1, within the
+                                // 32 KiB / 8192-dword D3D12 groupshared limit): a dword for each
+                                // lane read of the block that has the most, per console wave
+                                let hash_batch = super::by_hash::current_lowering().batch;
+                                if (hash_batch || super::by_hash::global_wave64_opt()) && group > 32 {
                                     let most = p
                                         .blocks
                                         .iter()
@@ -3662,8 +3725,11 @@ impl<'a> Lower<'a> {
                                         .max()
                                         .unwrap_or(0) as u32;
                                     if most > 1 {
-                                        batch_slots = Some((s.lds_dwords, most));
-                                        s.lds_dwords += most * group.div_ceil(64);
+                                        let need = most.saturating_mul(group.div_ceil(64));
+                                        if hash_batch || s.lds_dwords.saturating_add(need) <= 8192 {
+                                            batch_slots = Some((s.lds_dwords, most));
+                                            s.lds_dwords += need;
+                                        }
                                     }
                                 }
                             }
@@ -3758,9 +3824,13 @@ impl<'a> Lower<'a> {
             _ => Made::default(),
         };
         // a console wave in two host waves that exchange: the first-lane reads that need no
-        // exchange ([`with_made`])
+        // exchange ([`with_made`] or `VODKA_GLOBAL_WAVE64_OPT=1`)
         let scalars = match &exchange {
-            Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
+            Some((_, false, all))
+                if !LOCAL_WAVES.get() && (MADE.get() || super::by_hash::global_wave64_opt()) =>
+            {
+                super::made::find(p, x.st, all)
+            }
             _ => Default::default(),
         };
         // Where a native wave runs on one host wave, a uniform lane read can be
