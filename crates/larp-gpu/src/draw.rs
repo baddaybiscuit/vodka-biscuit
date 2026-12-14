@@ -7006,7 +7006,22 @@ impl State {
                     Some((k, entry_kind(*built.entries.get(entry)?), entry))
                 }));
             }
+            let inline_shifts = larp_shader::emit::inline_shifts();
+            // Replacement shaders (`every_slot`) read `SLOT_TABLES` words as
+            // raw view-heap slots without masking bits 29..30, so if `built`
+            // was uploaded with inline shifts packed, give `every_slot` stages
+            // an unpacked copy when any entry has a non-zero raw shift.
+            let needs_unpacked_shifts = stood.is_some()
+                && inline_shifts
+                && table_plan.every_slot
+                && built.words.iter().any(|&w| {
+                    w & larp_shader::emit::BYTES_IN_HEAP == 0 && {
+                        let s = host.shift_of(w);
+                        s != 0 && s <= 12 && (s & 3) == 0
+                    }
+                });
             let fast_table = stood.is_some()
+                && !needs_unpacked_shifts
                 && (cached_own.is_some() || (twins.is_empty() && viewed.is_empty() && reach as usize <= len));
             let own_start = if stood.is_some() && !fast_table {
                 let start = words.len();
@@ -7066,6 +7081,11 @@ impl State {
                     }
                     Some(())
                 })?;
+                if inline_shifts && !table_plan.every_slot {
+                    for w in &mut words[start..] {
+                        *w = pack_table_word(host, *w);
+                    }
+                }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
                 if cfg!(not(feature = "diagnostics"))
                     && single_table_stage
@@ -7111,9 +7131,10 @@ impl State {
             words.push(host.title_null());
             starts.push(Placed { slot: 0, source: Source::Own(0), len: 1, chunk: 0, offset: 0 });
         }
-        // The stage's own lists, together.
+        // The stage's own lists, together (already packed per-table above when
+        // `inline_shifts && !table_plan.every_slot`).
         if !words.is_empty() {
-            let (chunk, offset) = self.put(list, heap_key, host, words)?;
+            let (chunk, offset) = self.put_words(list, heap_key, host, words, false)?;
             for p in starts.iter_mut() {
                 if let Source::Own(start) = p.source {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
@@ -7766,7 +7787,8 @@ impl State {
     }
 
     /// `words` written into `list`'s scratch memory ([`State::place`]):
-    /// their chunk and byte offset.
+    /// their chunk and byte offset. When `VODKA_INLINE_SHIFTS=1`, packs each
+    /// non-heap slot's 2-bit `(shift >> 2)` into bits 29..30.
     fn put(
         &mut self,
         list: &HostList,
@@ -7774,10 +7796,27 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         words: &[u32],
     ) -> Option<(usize, u64)> {
+        self.put_words(list, heap_key, host, words, larp_shader::emit::inline_shifts())
+    }
+
+    fn put_words(
+        &mut self,
+        list: &HostList,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        words: &[u32],
+        pack_shifts: bool,
+    ) -> Option<(usize, u64)> {
         let (chunk, offset, to) = self.place(list, heap_key, host, PlaceRequest::Table(words.len()))?;
         // SAFETY: room for these words of the list's scratch memory, which
         // nothing else writes.
-        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
+        if pack_shifts {
+            for (i, &w) in words.iter().enumerate() {
+                unsafe { to.add(i).write(pack_table_word(host, w)) };
+            }
+        } else {
+            unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
+        }
         Some((chunk, offset))
     }
 
@@ -9121,6 +9160,17 @@ fn bytes_word_from_record(
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
     hold_fed_once(fed_held, list, copy, at, u64::from(len), Who::TableSrv);
     Some(larp_shader::emit::BYTES_IN_HEAP | units)
+}
+
+/// Pack a `SLOT_TABLES` word with its 2-bit inline raw view shift when it is a
+/// non-heap view-heap slot (`VODKA_INLINE_SHIFTS=1`). `BYTES_IN_HEAP` words are
+/// returned unchanged.
+#[inline]
+fn pack_table_word(host: &crate::descriptor::host::HostHeap, word: u32) -> u32 {
+    if word & larp_shader::emit::BYTES_IN_HEAP != 0 {
+        return word;
+    }
+    larp_shader::emit::pack_inline_shift(word, host.shift_of(word))
 }
 
 /// A list's entry (its index and class) with what a walk found: what its

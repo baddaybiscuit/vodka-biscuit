@@ -1438,6 +1438,13 @@ impl HostHeap {
         write_shift(self.shifts.as_ref().map(|s| &*s.1), index, shift);
     }
 
+    /// The raw view shift currently held for host slot `index` (`0`, `4`, `8`,
+    /// `12`, or `SHIFT_STRUCTURE`).
+    #[inline]
+    pub(crate) fn shift_of(&self, index: u32) -> u32 {
+        read_shift(self.shifts.as_ref().map(|s| &*s.1), index)
+    }
+
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
         self.strides.as_ref().map(|s| &s.0)
@@ -2828,6 +2835,16 @@ pub(super) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32)
     // dword, written with the slot's descriptor, which they read at the
     // same time likewise).
     unsafe { shifts.card.add(index as usize).write_volatile(shift) };
+}
+
+/// The shift currently held for host slot `index` in `shifts` (0 if none or
+/// out of range).
+#[inline]
+pub(super) fn read_shift<B>(shifts: Option<&Shifts<B>>, index: u32) -> u32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    shifts
+        .and_then(|s| s.held.get(index as usize))
+        .map_or(0, |a| u32::from(a.load(Relaxed)))
 }
 
 /// The report's line (diagnostics builds).
@@ -4789,5 +4806,28 @@ mod tests {
         // Second removal is a no-op.
         update_buffer_membership(&buffers, &changed, None, 7, false, None);
         assert!(changed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn read_shift_and_pack_inline_shift_preserve_t253_and_pack_valid_shifts() {
+        let mut backing = vec![0u32; larp_shader::emit::SLOT_STRIDES_COUNT as usize];
+        let shifts = Shifts::new((), backing.as_mut_ptr());
+        let cases = [
+            (10u32, 0u32, 0u32),
+            (11, 4, 4),
+            (12, 8, 8),
+            (13, 12, 12),
+            (14, larp_shader::emit::SHIFT_STRUCTURE, 0),
+        ];
+        for (slot, shift, expected_inline) in cases {
+            write_shift(Some(&shifts), slot, shift);
+            assert_eq!(backing[slot as usize], shift, "t253 must stay populated");
+            assert_eq!(read_shift(Some(&shifts), slot), shift);
+            let packed = larp_shader::emit::pack_inline_shift(slot, read_shift(Some(&shifts), slot));
+            assert_eq!(packed & larp_shader::emit::BYTES_IN_HEAP, 0);
+            assert_eq!(packed & larp_shader::emit::INLINE_SHIFT_SLOT_MASK, slot);
+            assert_eq!((packed >> (larp_shader::emit::INLINE_SHIFT_BIT - 2)) & 12, expected_inline);
+        }
+        assert_eq!(read_shift::<()>(None, 10), 0);
     }
 }
