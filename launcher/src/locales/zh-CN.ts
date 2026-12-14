@@ -1266,5 +1266,7 @@ export default {
   "{0}/{1} runtimes verified": "已校验 {0}/{1} 项运行库",
   "{0}: {1} PC Setup {2} not applied yet ({3}). Apply them below and try again.": "{0}：「电脑检查」中还有 {1} 项修复{2}尚未应用（{3}）。请在下方应用后重试。",
   "−1 Level": "降低 1 级",
-  "−2 Levels": "降低 2 级"
+  "−2 Levels": "降低 2 级",
+  "Biscuit": "Biscuit",
+  "Monochrome demoscene / keygen": "单色 Demoscene / Keygen",
 } satisfies Record<string, string>

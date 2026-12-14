@@ -401,39 +401,32 @@ async fn import_runtime(
     .map_err(|error| error.to_string())?
 }
 
+const UPDATES_DISABLED_MSG: &str =
+    "Automatic updates are disabled in vodka-biscuit to prevent overwriting the fork with upstream builds.";
+
 #[tauri::command]
 async fn check_update() -> Reply<updater::UpdateInfo> {
-    async_runtime::spawn_blocking(|| reply(updater::check()))
-        .await
-        .map_err(|error| error.to_string())?
+    Err(UPDATES_DISABLED_MSG.into())
 }
 
 #[tauri::command]
 async fn previous_releases() -> Reply<Vec<updater::UpdateInfo>> {
-    async_runtime::spawn_blocking(|| reply(updater::previous_releases()))
-        .await
-        .map_err(|error| error.to_string())?
+    Err(UPDATES_DISABLED_MSG.into())
 }
 
 #[tauri::command]
 async fn install_update(
-    app: AppHandle,
-    state: State<'_, Launcher>,
-    larp_exe: PathBuf,
-    version: Option<String>,
+    _app: AppHandle,
+    _state: State<'_, Launcher>,
+    _larp_exe: PathBuf,
+    _version: Option<String>,
 ) -> Reply<updater::UpdateInfo> {
-    let state = state.inner().clone();
-    async_runtime::spawn_blocking(move || {
-        reply(freeze_for_update(&state, || {
-            updater::install_and_restart(&app, &state.base, &larp_exe, version.as_deref())
-        }))
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    Err(UPDATES_DISABLED_MSG.into())
 }
 
 /// Community links the launcher may open. Only these fixed URLs are accepted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
+    ("biscuit-x", "https://x.com/bad_day_biscuit"),
     ("fluxer", "https://fluxer.gg/KWtkSeP9"),
     ("kofi", "https://ko-fi.com/skuza"),
     ("larpcity-releases", "https://github.com/larpcity/larp/releases"),

@@ -36,6 +36,29 @@ export const CORE_TOKEN_KEYS = ['bg', 'surface', 'fg', 'accent'] as const
 
 export const PALETTE_PRESETS: PalettePreset[] = [
   {
+    id: 'biscuit',
+    backendPreset: 'biscuit',
+    name: 'Biscuit',
+    tagline: 'Monochrome demoscene / keygen',
+    scheme: 'dark',
+    tokens: {
+      bg: '#0b0b0b',
+      'bg-elevated': '#0b0b0b',
+      surface: '#111111',
+      'surface-hover': '#1c1c1c',
+      border: '#444444',
+      'border-strong': '#f2f2f2',
+      fg: '#f2f2f2',
+      'fg-muted': '#b8b8b8',
+      'fg-subtle': '#767676',
+      accent: '#f2f2f2',
+      'accent-fg': '#0b0b0b',
+      ok: '#f2f2f2',
+      warn: '#b8b8b8',
+      danger: '#f2f2f2',
+    },
+  },
+  {
     id: 'ember',
     backendPreset: 'ember',
     name: 'Ember',
@@ -205,7 +228,7 @@ export function detectActivePreset(theme: Theme): PresetId {
   const found = PALETTE_PRESETS.find(
     preset => preset.id !== 'ink' && preset.backendPreset === theme.preset,
   )
-  return found ? found.id : 'ember'
+  return found ? found.id : 'biscuit'
 }
 
 export function hasCustomTokenOverrides(theme: Theme): boolean {
@@ -271,5 +294,5 @@ export function formatCssTokensSnippet(theme: Theme): string {
   const active = getPreset(detectActivePreset(theme))
   const resolved = resolveEffectiveTokens(theme)
   const lines = THEME_TOKENS.map(({ key }) => `  --${key}: ${resolved[key]};`)
-  return `/* VODKA Launcher — ${active.name} Palette */\n:root {\n  color-scheme: ${active.scheme};\n${lines.join('\n')}\n}\n`
+  return `/* vodka-biscuit Launcher — ${active.name} Palette */\n:root {\n  color-scheme: ${active.scheme};\n${lines.join('\n')}\n}\n`
 }

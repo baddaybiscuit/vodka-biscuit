@@ -2423,7 +2423,7 @@ function drawSettingsTabContent(): void {
             <p class="setting-desc"><bdi dir="ltr">v${esc(boot.appVersion)}</bdi></p>
           </div>
           <div class="setting-control-cell">
-            <button type="button" class="btn sm" data-action="previous-versions">
+            <button type="button" class="btn sm" data-action="previous-versions" hidden disabled>
               ${icons.revert}<span>${tx('Previous versions')}</span>
             </button>
           </div>
@@ -4847,9 +4847,9 @@ function mountShell(): void {
 
       <div class="shell">
         <aside class="rail" aria-label="${tx('Launcher navigation')}">
-          <div class="wordmark" data-tauri-drag-region aria-label="VODKA ${tx('by skuza')}">
-            <span class="wordmark-name" data-tauri-drag-region>VODKA</span>
-            <span class="wordmark-by" data-tauri-drag-region>${tx('by skuza')}</span>
+          <div class="wordmark" data-tauri-drag-region aria-label="vodka-biscuit">
+            <span class="wordmark-name" data-tauri-drag-region>vodka-biscuit</span>
+            <button type="button" class="wordmark-by wordmark-link" data-action="open-link" data-link="biscuit-x" title="https://x.com/bad_day_biscuit">@bad_day_biscuit</button>
           </div>
           <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="${tx('Primary views')}">
             ${TABS.map(
@@ -4867,7 +4867,11 @@ function mountShell(): void {
             ).join('')}
           </nav>
           <div class="rail-footer">
-            <div class="rail-links">
+            <div class="rail-credit" aria-label="Based on Vodka ${tx('by skuza')}">
+              <span class="rail-credit-title">Based on Vodka</span>
+              <span class="rail-credit-by">${tx('by skuza')}</span>
+            </div>
+            <div class="rail-links rail-links--subtle">
               <button type="button" class="rail-link fluxer" data-action="open-link" data-link="fluxer" title="${tx('Join the VODKA server on Fluxer')}">
                 <span class="rail-link-icon">${icons.chat}</span>
                 <span class="rail-link-text"><strong>${tx('Join Fluxer')}</strong><small>${tx('VODKA community')}</small></span>
@@ -4877,7 +4881,7 @@ function mountShell(): void {
                 <span class="rail-link-text"><strong>${tx('Support VODKA')}</strong><small>${tx('Buy me a Ko-fi')}</small></span>
               </button>
             </div>
-            <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="${tx('Check for updates (GitHub, mirror git.gtahub.st)')}">
+            <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="${tx('Check for updates (GitHub, mirror git.gtahub.st)')}" hidden disabled>
               <span class="rail-update-ver">v0.2.0</span>
               <span class="rail-update-label">${tx('Check updates')}</span>
             </button>
@@ -5037,9 +5041,6 @@ async function main(): Promise<void> {
     void refreshRuntimes(false)
   }
   drawUpdateUi()
-  window.setTimeout(() => {
-    void checkForUpdates(false)
-  }, 1200)
 
   // Keep the Play checklist visible while recommendations load in the background.
   void refreshSetup()

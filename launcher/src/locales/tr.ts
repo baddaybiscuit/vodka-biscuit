@@ -1066,5 +1066,7 @@ export default {
   "{0}/{1} Verified": "{0}/{1} doğrulandı",
   "{0}/{1} runtimes verified": "{0}/{1} bileşen doğrulandı",
   "−1 Level": "−1 seviye",
-  "−2 Levels": "−2 seviye"
+  "−2 Levels": "−2 seviye",
+  "Biscuit": "Biscuit",
+  "Monochrome demoscene / keygen": "Tek renkli demoscene / keygen",
 } satisfies Record<string, string>
