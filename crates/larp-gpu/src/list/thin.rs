@@ -578,7 +578,15 @@ struct MergeJob {
 impl MergeJob {
     fn run(&self) {
         let _guard = BatchGuard(&self.batch);
-        let runs = run_merged_chunk(self.kind, &self.recordings);
+        let runs = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_merged_chunk(self.kind, &self.recordings)
+        }))
+        .unwrap_or_else(|_| {
+            for rec in &self.recordings {
+                rec.finish_on_panic();
+            }
+            crate::host::fail(format_args!("a thread that merges lists panicked"))
+        });
         self.merged_runs.store(runs, Release);
     }
 }
@@ -915,6 +923,25 @@ impl Recording {
             self.moved.notify_all();
         }
         give_back(kept);
+        if !refs.is_empty() {
+            release_refs(refs);
+        }
+    }
+
+    /// Marks this recording finished if a merge worker panicked mid-chunk so
+    /// the submitting thread can never spin forever waiting on `done`.
+    fn finish_on_panic(&self) {
+        if self.done() {
+            return;
+        }
+        let refs = {
+            let mut inner = held(&self.inner);
+            inner.scheduled = false;
+            let refs = std::mem::take(&mut inner.refs);
+            self.done.store(true, Release);
+            refs
+        };
+        self.moved.notify_all();
         if !refs.is_empty() {
             release_refs(refs);
         }
@@ -1433,7 +1460,10 @@ fn merge_submitted_slots_with_mode(
 
     // Help drain any queued chunks from `MERGE_JOBS` so we never sit idle
     // (and never deadlock if no background workers are running, e.g. in tests).
-    while let Some(job) = held(&MERGE_JOBS).pop_front() {
+    // Pop into a local so the `MERGE_JOBS` mutex drops before `job.run()`.
+    loop {
+        let next = { held(&MERGE_JOBS).pop_front() };
+        let Some(job) = next else { break };
         job.run();
     }
 
