@@ -271,6 +271,11 @@ pub(crate) struct Host {
     adapter: Option<IDXGIAdapter3>,
     /// Use the unoptimized tiled-shadow shader on affected Blackwell drivers.
     shadow_od: bool,
+    /// Cross-list cache of synchronized depth-twin ranges when
+    /// `VODKA_LAZY_DEPTH_TWINS_V2=1` is enabled. Committed in submission order
+    /// (`Host::twins_submitted`) and invalidated immediately on depth/twin
+    /// writes, discards, or `HostTexture::drop`.
+    cross_list_twins: Mutex<LazyTwinCache>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -2464,6 +2469,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             presenter: Mutex::new(None),
             adapter,
             shadow_od,
+            cross_list_twins: Mutex::default(),
         })
     }
 }
@@ -11571,6 +11577,7 @@ impl Host {
             let send_title_list = !released && folded.is_none() && (own || list.has_gpu_work());
             if let Some(batches) = folded {
                 list.layouts_submitted();
+                self.twins_submitted(list);
                 queue_barriers(&mut prelude, batches);
             }
             let write_mark = late && list.ends_at_write();
@@ -11603,6 +11610,7 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
+                self.twins_submitted(list);
                 lists.push(Some((*list.list).clone()));
             }
             if send_title_list && can_append_prelude(unique && fold_barriers, write_mark, separate) && list.pending_close() {
@@ -12762,7 +12770,7 @@ impl HostList {
         if next != work {
             self.gpu_work.store(next, Ordering::Relaxed);
         }
-        if lazy_depth_twins_on() && !preserved && self.has_dirty(DIRTY_SYNCED_TWIN) {
+        if !lazy_depth_twins_v2_on() && lazy_depth_twins_on() && !preserved && self.has_dirty(DIRTY_SYNCED_TWIN) {
             self.lazy_twins.lock().unwrap_or_else(|e| e.into_inner()).invalidate_uav();
         }
     }
@@ -12789,9 +12797,10 @@ impl HostList {
         if self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED {
             self.gpu_work.store(GPU_COMMANDS, Ordering::Relaxed);
         }
-        if lazy_depth_twins_on() && self.has_dirty(DIRTY_SYNCED_TWIN) {
+        if lazy_depth_twins_any_on() && self.has_dirty(DIRTY_SYNCED_TWIN) {
             self.lazy_twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
+        with_cross_list_twins(|cache| cache.clear());
     }
 
     /// Tracks a title barrier call while the list can still be folded.
@@ -12863,11 +12872,15 @@ impl HostList {
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
         let write = wanted & WRITE_STATES != 0;
         self.note_gpu_commands(|| !write);
-        if write && lazy_depth_twins_on() && self.has_dirty(DIRTY_SYNCED_TWIN) {
-            self.lazy_twins
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .on_use(copy.texture.as_raw() as usize, wanted);
+        if write && lazy_depth_twins_any_on() {
+            let depth_raw = copy.texture.as_raw() as usize;
+            if self.has_dirty(DIRTY_SYNCED_TWIN) {
+                self.lazy_twins
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .on_use(depth_raw, wanted);
+            }
+            with_cross_list_twins(|cache| cache.on_use(depth_raw, wanted));
         }
         let legal = legal_for(copy.flags(), wanted);
         let copy_ptr = std::sync::Arc::as_ptr(copy) as usize;
@@ -12978,15 +12991,18 @@ impl HostList {
     /// written where the entry says so.
     pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
         self.mark_dirty(DIRTY_NAMED | DIRTY_ENTRIES);
-        if lazy_depth_twins_on()
+        if lazy_depth_twins_any_on()
             && written
             && layout != crate::barriers::LAYOUT_UNORDERED_ACCESS
-            && self.has_dirty(DIRTY_SYNCED_TWIN)
         {
-            self.lazy_twins
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .invalidate_depth(copy.texture.as_raw() as usize);
+            let depth_raw = copy.texture.as_raw() as usize;
+            if self.has_dirty(DIRTY_SYNCED_TWIN) {
+                self.lazy_twins
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .invalidate_depth(depth_raw);
+            }
+            with_cross_list_twins(|cache| cache.invalidate_depth(depth_raw));
         }
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
@@ -13137,11 +13153,17 @@ impl HostList {
             depth.shape(),
             twin.plane.is_some(),
         );
-        let lazy = lazy_depth_twins_on();
+        let lazy_v2 = lazy_depth_twins_v2_on();
+        let lazy = lazy_v2 || lazy_depth_twins_on();
         if let Some(sync) = sync {
             if lazy {
                 let mut cache = self.lazy_twins.lock().unwrap_or_else(|e| e.into_inner());
                 if cache.skip_copy(sync, colour) {
+                    return false;
+                }
+                if lazy_v2 && with_cross_list_twins(|cross| cross.skip_copy(sync, colour)).unwrap_or(false) {
+                    cache.record(sync, colour);
+                    self.mark_dirty(DIRTY_SYNCED_TWIN);
                     return false;
                 }
             } else if self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED
@@ -18185,6 +18207,52 @@ fn lazy_depth_twins_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VODKA_LAZY_DEPTH_TWINS").is_some_and(|v| v == "1"))
 }
 
+/// Opt-in (`VODKA_LAZY_DEPTH_TWINS_V2=1`, default off): persist synchronized
+/// depth-twin ranges across `HostList` boundaries (committed in submission
+/// order) and scope UAV invalidation to actual UAV writes (`uses` with
+/// `UNORDERED_ACCESS`) rather than invalidating `in_uav` twins on every
+/// unrelated non-read-only GPU command. Supersedes `VODKA_LAZY_DEPTH_TWINS=1`.
+fn lazy_depth_twins_v2_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VODKA_LAZY_DEPTH_TWINS_V2").is_some_and(|v| v == "1"))
+}
+
+#[inline(always)]
+fn lazy_depth_twins_any_on() -> bool {
+    lazy_depth_twins_v2_on() || lazy_depth_twins_on()
+}
+
+fn with_cross_list_twins<R>(f: impl FnOnce(&mut LazyTwinCache) -> R) -> Option<R> {
+    if !lazy_depth_twins_v2_on() {
+        return None;
+    }
+    let host = HOST.get()?.as_ref().ok()?;
+    Some(f(&mut host.cross_list_twins.lock().unwrap_or_else(|e| e.into_inner())))
+}
+
+/// Invalidates any cross-list cached depth-twin ranges for a dropped
+/// `HostTexture` so recreated resources at the same raw pointer cannot alias.
+pub(crate) fn invalidate_depth_twin_on_drop(depth: usize) {
+    with_cross_list_twins(|cache| cache.invalidate_depth(depth));
+}
+
+impl Host {
+    /// Commits surviving synced depth-twin entries from a submitted `HostList`
+    /// into the cross-list cache in submission order (`VODKA_LAZY_DEPTH_TWINS_V2=1`).
+    fn twins_submitted(&self, list: &HostList) {
+        if !lazy_depth_twins_v2_on() || !list.has_dirty(DIRTY_SYNCED_TWIN) {
+            return;
+        }
+        let list_cache = list.lazy_twins.lock().unwrap_or_else(|e| e.into_inner());
+        if !list_cache.entries.is_empty() {
+            self.cross_list_twins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .commit_from(&list_cache);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LazyTwinEntry {
     sync: TwinSync,
@@ -18242,6 +18310,14 @@ impl LazyTwinCache {
 
     fn clear(&mut self) {
         self.entries.clear();
+    }
+
+    /// Commits surviving synced entries from a submitted `HostList`'s cache
+    /// into the cross-list cache (`VODKA_LAZY_DEPTH_TWINS_V2=1`).
+    fn commit_from(&mut self, list_cache: &LazyTwinCache) {
+        for entry in &list_cache.entries {
+            self.record(entry.sync, entry.in_uav);
+        }
     }
 }
 
@@ -18448,6 +18524,68 @@ mod group_plan_tests {
         cache.on_use(a.depth, DEPTH_WRITE);
         assert!(!cache.skip_copy(a, true));
         assert!(cache.skip_copy(b, true));
+    }
+
+    #[test]
+    fn lazy_depth_twins_v2_default_off() {
+        if std::env::var_os("VODKA_LAZY_DEPTH_TWINS_V2").is_none() {
+            assert!(!lazy_depth_twins_v2_on());
+        }
+    }
+
+    #[test]
+    fn lazy_depth_twins_v2_cross_list_reuse_and_invalidation() {
+        const UNORDERED_ACCESS: u32 = 0x8;
+        const DEPTH_WRITE: u32 = 0x10;
+        const DEPTH_READ: u32 = 0x20;
+        const COPY_DEST: u32 = 0x400;
+        let whole = crate::barriers::WHOLE;
+        let shape = [1, 1, 1];
+        let a = TwinSync::for_copy(100, 200, whole, shape, false).unwrap();
+        let b = TwinSync::for_copy(300, 400, whole, shape, false).unwrap();
+
+        let mut host_cross = LazyTwinCache::default();
+
+        // List 1: syncs A (twin_out, !in_uav) and B (twin_in, in_uav), then submits.
+        let mut list1 = LazyTwinCache::default();
+        list1.record(a, false);
+        list1.record(b, true);
+        host_cross.commit_from(&list1);
+
+        // List 2 starts fresh (empty per-list cache) and reuses both A and B
+        // across the list boundary without redundant copies.
+        let mut list2 = LazyTwinCache::default();
+        assert!(!list2.skip_copy(a, true));
+        assert!(host_cross.skip_copy(a, true));
+        list2.record(a, true);
+        assert!(host_cross.skip_copy(b, false));
+
+        // Read-only depth use does not invalidate A or B.
+        list2.on_use(a.depth, DEPTH_READ);
+        host_cross.on_use(a.depth, DEPTH_READ);
+        assert!(host_cross.skip_copy(a, false));
+
+        // Actual UAV write to A's twin (uses(..., UNORDERED_ACCESS)) invalidates A
+        // on both list and cross-list caches, while preserving B.
+        list2.on_use(a.depth, UNORDERED_ACCESS);
+        host_cross.on_use(a.depth, UNORDERED_ACCESS);
+        assert!(!list2.skip_copy(a, false));
+        assert!(!host_cross.skip_copy(a, false));
+        assert!(host_cross.skip_copy(b, false));
+
+        // Depth write / ClearDepthStencilView / COPY_DEST on B invalidates B
+        // across list boundaries.
+        host_cross.on_use(b.depth, DEPTH_WRITE);
+        assert!(!host_cross.skip_copy(b, true));
+
+        // Re-record B and verify COPY_DEST and drop-style invalidation.
+        host_cross.record(b, false);
+        host_cross.on_use(b.depth, COPY_DEST);
+        assert!(!host_cross.skip_copy(b, true));
+
+        host_cross.record(b, false);
+        host_cross.invalidate_depth(b.depth);
+        assert!(!host_cross.skip_copy(b, true));
     }
 
     #[test]

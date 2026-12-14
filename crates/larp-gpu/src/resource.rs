@@ -2048,7 +2048,9 @@ impl HostTexture {
 impl Drop for HostTexture {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
+        use windows::core::Interface as _;
         crate::host::invalidate_target_views();
+        crate::host::invalidate_depth_twin_on_drop(self.texture.as_raw() as usize);
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
         if !self.casts.is_empty() {
