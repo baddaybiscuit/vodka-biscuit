@@ -148,6 +148,7 @@ const TURBO_PRESET_ENV: &[(&str, &str)] = &[
     ("VODKA_PREFIX_SCHED", "1"),
     ("VODKA_DESC_BATCH_CMP", "1"),
     ("VODKA_SENDPREP_INDEX", "1"),
+    ("LARP_DLSS_PRESET", "E"),
 ];
 
 fn apply_turbo_preset(child: &mut Command, has_user_env: impl Fn(&str) -> bool) {
