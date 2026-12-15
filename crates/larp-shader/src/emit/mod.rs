@@ -581,6 +581,15 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
     lower::with_quad_mask(|| translate(container))
 }
 
+/// [`translate`] of a vertex or mesh program's container, as a depth-only
+/// variant that drops non-system-value (`kind == 0`) vertex and primitive
+/// parameter exports so dead attribute fetches and ALU are eliminated by DCE
+/// (`lower::with_depth_only`). Programs of other stages translate as by
+/// [`translate`].
+pub fn translate_depth_only(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_depth_only(|| translate(container))
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
 /// stencil only): it reads the position the first stage writes (`first`, its
 /// translation's container, at the same row of its signature), kills the pixels

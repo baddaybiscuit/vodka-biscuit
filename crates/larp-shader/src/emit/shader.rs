@@ -374,6 +374,10 @@ pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
     pub pixel: bool,
+    /// Depth-only VS/MS variant (`lower::with_depth_only`): compact output
+    /// signature rows after DCE so `OSG1`/`PSG1`/`PSV0`/`dx.viewIdState`
+    /// exclude stripped `kind == 0` parameters.
+    pub depth_only: bool,
     pub inputs: Vec<SigElement>,
     pub outputs: Vec<SigElement>,
     /// A mesh shader's per-primitive outputs.
@@ -475,6 +479,7 @@ impl Shader {
                 res_ret,
             },
             pixel,
+            depth_only: false,
             inputs: Vec::new(),
             outputs: Vec::new(),
             prims: Vec::new(),
@@ -1129,6 +1134,26 @@ impl Shader {
             self.m.named_md("dx.resources", vec![r]);
         }
 
+        if self.depth_only {
+            fn compact_sig_rows(els: &mut [SigElement]) {
+                let mut row_map: Vec<(u32, u32)> = Vec::new();
+                for el in els.iter_mut() {
+                    if let Some(old_row) = el.row {
+                        let new_row = if let Some(&(_, mapped)) = row_map.iter().find(|&&(r, _)| r == old_row) {
+                            mapped
+                        } else {
+                            let next = row_map.len() as u32;
+                            row_map.push((old_row, next));
+                            next
+                        };
+                        el.row = Some(new_row);
+                    }
+                }
+            }
+            compact_sig_rows(&mut self.outputs);
+            compact_sig_rows(&mut self.prims);
+        }
+
         let graphics = self.threads.is_none() || self.mesh.is_some();
         if graphics {
             // shortcut: every output is declared to depend on every input; the
@@ -1511,5 +1536,57 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    #[test]
+    fn depth_only_keeps_position_and_drops_param_outputs() {
+        let mut s = Shader::new(false);
+        s.depth_only = true;
+        s.outputs = vec![
+            SigElement {
+                name: "TEXCOORD".into(),
+                index: 0,
+                kind: 0,
+                comp: 9,
+                interp: 2,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0xf,
+                half: false,
+            },
+            SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 4,
+                row: Some(1),
+                col: 0,
+                cols: 4,
+                usage: 0xf,
+                half: false,
+            },
+        ];
+        // Depth-only lowering retains only non-zero system values before
+        // emitting storeOutput, then finish() compacts their signature rows.
+        s.outputs.retain(|o| o.kind != 0);
+        let b = s.entry;
+        let zero = s.m.i32(0);
+        let fzero = s.m.f32(0);
+        for col in 0..4u8 {
+            let c = s.m.i8(col);
+            let voidt = s.t.void;
+            s.op(b, "storeOutput.f32", Attr::NoUnwind, voidt, 5, &[zero, zero, c, fzero]);
+        }
+        s.m.terminate(b, Term::Ret);
+        let dxil = s.finish();
+        let container = crate::Container::parse(&dxil).expect("valid DXBC container");
+        let osg = container.part(crate::FourCC::OSG1).expect("OSG1 part");
+        let sig = crate::emit::signature(osg.data).expect("valid OSG1 signature");
+        assert_eq!(sig.len(), 1);
+        assert_eq!(sig[0].name, "SV_Position");
+        assert_eq!(sig[0].kind, 3);
+        assert_eq!(sig[0].row, Some(0));
     }
 }

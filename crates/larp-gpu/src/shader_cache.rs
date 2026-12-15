@@ -305,7 +305,7 @@ fn build() -> &'static [u8; 32] {
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, false, translate)
+    translation(container, ShaderVariant::Normal, translate)
 }
 
 /// The quad mask variant of a pixel program's translation
@@ -313,20 +313,40 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, true, translate)
+    translation(container, ShaderVariant::QuadMasked, translate)
 }
 
-fn variant_id(quad: bool) -> &'static str {
-    if quad {
-        "shader-quad-mask.dxil"
-    } else {
-        "shader.dxil"
+/// The depth-only variant of a vertex or mesh program's translation
+/// (`larp_shader::emit::translate_depth_only`), from the cache when there
+/// is one: an entry of its own, beside the program's color-pass translation.
+pub(crate) fn host_shader_depth_only(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_depth_only(c).map_err(|e| e.to_string());
+    translation(container, ShaderVariant::DepthOnly, translate)
+}
+
+#[derive(Clone, Copy)]
+enum ShaderVariant {
+    Normal,
+    QuadMasked,
+    DepthOnly,
+}
+
+fn variant_id_for(variant: ShaderVariant) -> &'static str {
+    match variant {
+        ShaderVariant::Normal => "shader.dxil",
+        ShaderVariant::QuadMasked => "shader-quad-mask.dxil",
+        ShaderVariant::DepthOnly => "shader-depth-only.dxil",
     }
 }
 
-fn translation_key(container: &[u8], quad: bool, strips: Strips) -> CacheKey {
+#[cfg(test)]
+fn variant_id(quad: bool) -> &'static str {
+    variant_id_for(if quad { ShaderVariant::QuadMasked } else { ShaderVariant::Normal })
+}
+
+fn translation_key(container: &[u8], variant: ShaderVariant, strips: Strips) -> CacheKey {
     cache_key(
-        variant_id(quad),
+        variant_id_for(variant),
         build(),
         larp_shader::emit::host_uses_wave32(),
         larp_shader::emit::differs_by_diagnostics(container),
@@ -338,12 +358,13 @@ fn translation_key(container: &[u8], quad: bool, strips: Strips) -> CacheKey {
 /// Probe persistence before shedding DXIL. A miss must never translate,
 /// repair an entry or contribute to gameplay hit/miss counts.
 pub(crate) fn cached_dxil(container: &[u8], quad: bool) -> Option<Vec<u8>> {
-    CACHE.cached_dxil(|| translation_key(container, quad, postfx_strips(container)))
+    let variant = if quad { ShaderVariant::QuadMasked } else { ShaderVariant::Normal };
+    CACHE.cached_dxil(|| translation_key(container, variant, postfx_strips(container)))
 }
 
 fn translation(
     container: &[u8],
-    quad: bool,
+    variant: ShaderVariant,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
     // Use the same strips for the key and for translation on a miss,
@@ -352,11 +373,11 @@ fn translation(
     let translate = |c: &[u8]| larp_shader::emit::with_postfx_strips(strips, || translate(c));
     let out = CACHE.cached(
         container,
-        || translation_key(container, quad, strips),
+        || translation_key(container, variant, strips),
         translate,
     );
     if strips.any() {
-        stripped(container, variant_id(quad), strips, &out);
+        stripped(container, variant_id_for(variant), strips, &out);
     }
     out
 }
@@ -1147,5 +1168,17 @@ mod tests {
             strips_of(false, false, false, false),
             Strips { vignette: true, gradient: true, dof: true, heat_haze: true }
         );
+    }
+
+    #[test]
+    fn depth_only_variant_has_distinct_cache_key() {
+        let normal = cache_key(variant_id_for(ShaderVariant::Normal), &[1; 32], true, false, &[2; 32], b"vs-container");
+        let quad =
+            cache_key(variant_id_for(ShaderVariant::QuadMasked), &[1; 32], true, false, &[2; 32], b"vs-container");
+        let depth_only =
+            cache_key(variant_id_for(ShaderVariant::DepthOnly), &[1; 32], true, false, &[2; 32], b"vs-container");
+        assert_ne!(depth_only, normal);
+        assert_ne!(depth_only, quad);
+        assert_ne!(normal, quad);
     }
 }

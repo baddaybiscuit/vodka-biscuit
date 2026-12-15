@@ -593,6 +593,25 @@ fn shadow_ps_strip_enabled() -> bool {
     })
 }
 
+fn parse_shadow_geom_strip(val: Option<&str>) -> bool {
+    parse_shadow_ps_strip(val)
+}
+
+/// Opt-in (`VODKA_SHADOW_GEOM_STRIP=1`, default off): for depth-only graphics
+/// and mesh pipelines with no pixel shader (including those whose PS was
+/// stripped by `VODKA_SHADOW_PS_STRIP=1`), swap the VS/MS to its depth-only
+/// translation variant that drops dead `Target::Param`/`PrimitiveParam` exports.
+fn shadow_geom_strip_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_shadow_geom_strip(std::env::var("VODKA_SHADOW_GEOM_STRIP").ok().as_deref());
+        if on {
+            tracing::info!("host pipeline: depth-only VS/MS export stripping enabled (VODKA_SHADOW_GEOM_STRIP=1)");
+        }
+        on
+    })
+}
+
 /// Conservative DXIL/DXBC container check for depth-only pixel shader stripping.
 /// Rejects any container that fails to parse, exports any non-`SV_Target` system
 /// value (`SV_Depth*`, `SV_Coverage`, `SV_StencilRef`, etc.), sets `PSV0`
@@ -673,6 +692,8 @@ pub(crate) struct Stage {
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
+    /// The stage runs its program's depth-only variant (`Shader::depth_only_translated`).
+    pub(crate) depth_only: bool,
     /// The stage fell back to the unreplaced translation after D3D12 refused
     /// a pipeline that used a shader replacement (`Shader::unreplaced_translated`).
     pub(crate) fallback: bool,
@@ -830,6 +851,8 @@ impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
         if self.quad {
             self.shader.quad_translated()
+        } else if self.depth_only {
+            self.shader.depth_only_translated()
         } else if self.fallback {
             self.shader.unreplaced_translated()
         } else {
@@ -990,26 +1013,29 @@ impl HostPipeline {
             (true, None, Some(first)) => Some(super::quad_mask_stage(first)?),
             _ => None,
         };
-        // Each stage, and whether it runs its program's quad mask variant.
+        // Each stage, whether it runs its program's quad mask variant, and
+        // whether it runs its depth-only VS/MS variant.
         let mut stages = if let Some(cs) = compute {
-            vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false)]
+            vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false, false)]
         } else {
             let first = match (mesh, find("vertex")) {
-                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, false),
-                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, false),
+                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, false, false),
+                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, false, false),
                 (None, None) => return refuse("no vertex or mesh shader", shaders),
             };
             let mut stages = vec![first];
-            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, quad)));
-            stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
+            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, quad, false)));
+            stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false, false)));
             stages
         };
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
-        fn translation(s: &Shader, quad: bool, fallback: bool) -> Option<&Translated> {
+        fn translation(s: &Shader, quad: bool, depth_only: bool, fallback: bool) -> Option<&Translated> {
             if quad {
                 s.quad_translated()
+            } else if depth_only {
+                s.depth_only_translated()
             } else if fallback && s.translated().is_some_and(|t| t.replaced) {
                 s.unreplaced_translated()
             } else {
@@ -1017,12 +1043,12 @@ impl HostPipeline {
             }
         }
         let can_fallback =
-            !fallback && stages.iter().any(|&(s, _, q)| !q && s.translated().is_some_and(|t| t.replaced));
-        for &(s, _, quad) in &stages {
-            translation(s, quad, fallback)?;
+            !fallback && stages.iter().any(|&(s, _, q, d)| !q && !d && s.translated().is_some_and(|t| t.replaced));
+        for &(s, _, quad, depth_only) in &stages {
+            translation(s, quad, depth_only, fallback)?;
         }
         let mut dxils: Vec<Option<Arc<[u8]>>> =
-            stages.iter().map(|&(s, _, quad)| s.dxil_bytes(quad, fallback)).collect();
+            stages.iter().map(|&(s, _, quad, _)| s.dxil_bytes(quad, fallback)).collect();
         if dxils.iter().any(Option::is_none) {
             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
             return None;
@@ -1036,7 +1062,7 @@ impl HostPipeline {
             && stages.len() == 2
             && stages[1].1 == D3D12_SHADER_VISIBILITY_PIXEL
             && let Some(g) = g
-            && let Some(ps_t) = translation(stages[1].0, stages[1].2, fallback)
+            && let Some(ps_t) = translation(stages[1].0, stages[1].2, stages[1].3, fallback)
             && let Some(ps_dxil) = dxils[1].as_deref()
             && shadow_ps_strip_eligible(g, quad, ps_t, ps_dxil)
         {
@@ -1048,8 +1074,29 @@ impl HostPipeline {
                 "host pipeline: stripped depth-only shadow PS (VODKA_SHADOW_PS_STRIP=1)"
             );
         }
+        if shadow_geom_strip_enabled()
+            && compute.is_none()
+            && quad_stage.is_none()
+            && stages.len() == 1
+            && let Some(g) = g
+            && g.targets.NumRenderTargets == 0
+            && g.depth_format != DXGI_FORMAT_UNKNOWN
+            && g.topology.0 != RECTANGLES
+            && !translation(stages[0].0, stages[0].2, stages[0].3, fallback).is_none_or(|t| t.replaced)
+            && let Some(depth_dxil) = stages[0].0.dxil_bytes_depth_only()
+        {
+            stages[0].3 = true;
+            dxils[0] = Some(depth_dxil);
+            tracing::debug!(
+                ?shaders,
+                mesh = mesh.is_some(),
+                "host pipeline: swapped depth-only VS/MS variant (VODKA_SHADOW_GEOM_STRIP=1)"
+            );
+        }
         let host = host()?;
-        let any_stage_stores = stages.iter().any(|&(s, _, quad)| translation(s, quad, fallback).is_none_or(|t| t.stores));
+        let any_stage_stores = stages
+            .iter()
+            .any(|&(s, _, quad, depth_only)| translation(s, quad, depth_only, fallback).is_none_or(|t| t.stores));
         // System root SRVs bound to the same GPU VA in every stage (the heap's
         // shifts/strides tables and the title-memory directory): when both
         // stages of a graphics pipeline declare one, share a single root
@@ -1064,8 +1111,8 @@ impl HostPipeline {
             compute.is_none()
                 && stages.len() >= 2
                 && is_shared_sys_srv(slot)
-                && stages.iter().all(|&(s, _, q)| {
-                    translation(s, q, fallback).is_some_and(|tr| tr.host.root_srvs.contains(&slot))
+                && stages.iter().all(|&(s, _, q, d)| {
+                    translation(s, q, d, fallback).is_some_and(|tr| tr.host.root_srvs.contains(&slot))
                 })
         };
         let mut shared_sys_srvs: Vec<(u8, u32)> = Vec::new();
@@ -1079,10 +1126,11 @@ impl HostPipeline {
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places: Vec<u8> = Vec::new();
         let mut bound = Vec::new();
-        for &(shader, visibility, quad) in &stages {
-            let translated = translation(shader, quad, fallback)?;
+        for &(shader, visibility, quad, depth_only) in &stages {
+            let translated = translation(shader, quad, depth_only, fallback)?;
             let t = &translated.host;
-            let stage_fallback = fallback && !quad && shader.translated().is_some_and(|t| t.replaced);
+            let stage_fallback =
+                fallback && !quad && !depth_only && shader.translated().is_some_and(|t| t.replaced);
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
@@ -1093,6 +1141,7 @@ impl HostPipeline {
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: !stage_fallback && crate::shader_replace::heap_structures(&shader.hash),
                 quad,
+                depth_only,
                 fallback: stage_fallback,
                 plan: translated.plan(),
             };
@@ -1255,12 +1304,12 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        let has_pixel = stages.iter().any(|&(_, vis, _)| vis == D3D12_SHADER_VISIBILITY_PIXEL);
+        let has_pixel = stages.iter().any(|&(_, vis, _, _)| vis == D3D12_SHADER_VISIBILITY_PIXEL);
         let zero_gs_rect = compute.is_none()
             && mesh.is_none()
             && g.is_some_and(|g| g.topology.0 == RECTANGLES)
-            && stages.first().is_some_and(|&(vs_shader, _, vs_quad)| {
-                let Some(vs_t) = translation(vs_shader, vs_quad, fallback) else {
+            && stages.first().is_some_and(|&(vs_shader, _, vs_quad, vs_depth_only)| {
+                let Some(vs_t) = translation(vs_shader, vs_quad, vs_depth_only, fallback) else {
                     return false;
                 };
                 let ps_dxil = dxils.get(1).and_then(|o| o.as_deref());
@@ -2521,6 +2570,21 @@ mod tests {
         assert!(parse_shadow_ps_strip(Some("TRUE")));
         assert!(parse_shadow_ps_strip(Some("on")));
         assert!(parse_shadow_ps_strip(Some("yes")));
+    }
+
+    #[test]
+    fn parse_shadow_geom_strip_env_values() {
+        assert!(!parse_shadow_geom_strip(None));
+        assert!(!parse_shadow_geom_strip(Some("")));
+        assert!(!parse_shadow_geom_strip(Some("0")));
+        assert!(!parse_shadow_geom_strip(Some("false")));
+        assert!(!parse_shadow_geom_strip(Some("off")));
+        assert!(parse_shadow_geom_strip(Some("1")));
+        assert!(parse_shadow_geom_strip(Some(" 1 ")));
+        assert!(parse_shadow_geom_strip(Some("true")));
+        assert!(parse_shadow_geom_strip(Some("TRUE")));
+        assert!(parse_shadow_geom_strip(Some("on")));
+        assert!(parse_shadow_geom_strip(Some("yes")));
     }
 
     #[test]
