@@ -172,6 +172,10 @@ pub(crate) fn merge_submit_lists() -> bool {
 /// Default per-thread bound on held small lists for `VODKA_CHAIN_SMALL_LISTS=1`.
 const DEFAULT_CHAIN_SMALL_MAX: usize = 4;
 
+/// Default maximum word count for a small list to be held in `HELD_SMALL`
+/// (`VODKA_CHAIN_SMALL_WORDS`, default 192 words = half a chunk).
+const DEFAULT_CHAIN_SMALL_WORDS: usize = 192;
+
 /// Parses `VODKA_CHAIN_SMALL_LISTS` (default off; enabled by `1`/`on`/`true`/`yes`).
 fn parse_chain_small_lists(raw: Option<&str>) -> bool {
     parse_merge_submit_lists(raw)
@@ -182,6 +186,13 @@ fn parse_chain_small_max(raw: Option<&str>) -> usize {
     raw.and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&n| n >= 1)
         .unwrap_or(DEFAULT_CHAIN_SMALL_MAX)
+}
+
+/// Parses `VODKA_CHAIN_SMALL_WORDS` (default 192; minimum 1).
+fn parse_chain_small_words(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(DEFAULT_CHAIN_SMALL_WORDS)
 }
 
 /// Whether small thin-recorded lists (those closing inside their first chunk)
@@ -195,6 +206,7 @@ pub(crate) fn chain_small() -> bool {
         if enabled {
             tracing::info!(
                 max_held = chain_small_max(),
+                max_words = chain_small_words(),
                 "VODKA_CHAIN_SMALL_LISTS=1: holding small lists for submit-time chaining"
             );
         }
@@ -207,6 +219,13 @@ pub(crate) fn chain_small() -> bool {
 pub(crate) fn chain_small_max() -> usize {
     static MAX: OnceLock<usize> = OnceLock::new();
     *MAX.get_or_init(|| parse_chain_small_max(std::env::var("VODKA_CHAIN_SMALL_MAX").ok().as_deref()))
+}
+
+/// Maximum word count of a small list held per recording thread when
+/// `VODKA_CHAIN_SMALL_LISTS=1` (`VODKA_CHAIN_SMALL_WORDS`, default 192).
+pub(crate) fn chain_small_words() -> usize {
+    static MAX_WORDS: OnceLock<usize> = OnceLock::new();
+    *MAX_WORDS.get_or_init(|| parse_chain_small_words(std::env::var("VODKA_CHAIN_SMALL_WORDS").ok().as_deref()))
 }
 
 struct ChainStats {
@@ -425,6 +444,9 @@ pub(super) struct Front {
     has_barrier: bool,
     has_non_barrier_op: bool,
     has_prelude_setup: bool,
+    /// Set when `WAIT_VALUE*` or `WRITE32`/`WRITE64` is recorded; excludes the
+    /// list from `HELD_SMALL` so value-sync lists stay eagerly translated.
+    has_sync: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
     /// list closed): kept until the next reset, as without the deferral.
     unrecorded: Vec<Vec<u8>>,
@@ -493,6 +515,7 @@ impl Front {
         self.has_barrier = false;
         self.has_non_barrier_op = false;
         self.has_prelude_setup = false;
+        self.has_sync = false;
         self.retain(pipeline);
         self.put(RESET, &[pipeline as u64]);
     }
@@ -503,6 +526,14 @@ impl Front {
             RESET | CLOSE => {}
             BARRIER | BARRIER_GROUPS => self.has_barrier = true,
             UPLOAD => self.has_prelude_setup = true,
+            op if op == Plain::WRITE32 as u64
+                || op == Plain::WRITE64 as u64
+                || op == Plain::WAIT_VALUE as u64
+                || op == Plain::WAIT_VALUE64 as u64 =>
+            {
+                self.has_sync = true;
+                self.has_non_barrier_op = true;
+            }
             _ => self.has_non_barrier_op = true,
         }
     }
@@ -567,7 +598,13 @@ impl Front {
         let words = std::mem::replace(&mut self.words, fresh);
         let refs = std::mem::take(&mut self.refs);
         let merge = merge_submit_lists();
-        let hold = chain && !merge && closing && recording.handed.load(Relaxed) == 0 && words.len() < chunk();
+        let max_words = chain_small_words().min(chunk());
+        let hold = chain
+            && !merge
+            && closing
+            && !self.has_sync
+            && recording.handed.load(Relaxed) == 0
+            && words.len() <= max_words;
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push(words);
@@ -788,6 +825,33 @@ impl MergeJob {
 // checks for blocked submissions only between complete chunks (#811).
 const WORKER_QUANTUM: usize = 4;
 static SUBMITTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Parses `VODKA_THIN_QUANTUM_1` (default off; enabled by `1`/`on`/`true`/`yes`).
+fn parse_thin_quantum_1(raw: Option<&str>) -> bool {
+    parse_merge_submit_lists(raw)
+}
+
+/// Whether worker threads drop their handoff quantum from `WORKER_QUANTUM` (4)
+/// to `1` chunk whenever `SUBMITTING != 0` so blocked submissions preempt
+/// background translation immediately (`VODKA_THIN_QUANTUM_1=1`, default off).
+fn thin_quantum_1() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = parse_thin_quantum_1(std::env::var("VODKA_THIN_QUANTUM_1").ok().as_deref());
+        if enabled {
+            tracing::info!(
+                "VODKA_THIN_QUANTUM_1=1: dropping worker quantum to 1 chunk while SUBMITTING != 0"
+            );
+        }
+        enabled
+    })
+}
+
+/// Effective worker handoff quantum in chunks.
+#[inline]
+fn worker_quantum(quantum_1: bool, submitting: bool) -> usize {
+    if quantum_1 && submitting { 1 } else { WORKER_QUANTUM }
+}
 
 fn early_priority() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -1093,9 +1157,27 @@ impl Recording {
         true
     }
 
-    /// Whether this recording is unscheduled, untranslated, and has no back
-    /// list yet — eligible to be merged into a shared host command list.
-    fn can_merge(&self) -> bool {
+    /// Atomically claims an unscheduled, untranslated recording with no back
+    /// list yet for submit-time merging. Setting `inner.scheduled = true`
+    /// under the same `inner` lock closes the TOCTOU window where `HELD_SMALL`
+    /// eviction could hand the recording to a worker before `run_merged_into`
+    /// runs.
+    fn try_claim_for_merge(&self) -> bool {
+        if self.done() || self.back_ptr.load(Acquire) != 0 {
+            return false;
+        }
+        let mut inner = held(&self.inner);
+        if inner.scheduled || inner.back != 0 || inner.finished != 0 || !inner.has_pending() {
+            return false;
+        }
+        inner.scheduled = true;
+        true
+    }
+
+    /// Non-mutating check used only in tests to inspect whether a recording is
+    /// still unscheduled and eligible for submit-time merging.
+    #[cfg(test)]
+    fn is_mergeable(&self) -> bool {
         if self.done() || self.back_ptr.load(Acquire) != 0 {
             return false;
         }
@@ -1104,6 +1186,7 @@ impl Recording {
     }
 
     /// Translates all pending chunks of this recording onto `back` using `mode`.
+    /// Caller MUST have already claimed this recording via [`Self::try_claim_for_merge`].
     /// When `assign_back` is true, this recording takes ownership of `back`
     /// (for recycling on `Drop`); otherwise `inner.back` stays 0 so only the
     /// run's first recording owns and recycles `back`.
@@ -1113,7 +1196,10 @@ impl Recording {
         }
         let chunks = {
             let mut inner = held(&self.inner);
-            inner.scheduled = true;
+            debug_assert!(
+                inner.scheduled && inner.back == 0 && inner.finished == 0 && inner.has_pending(),
+                "run_merged_into requires a recording claimed via try_claim_for_merge"
+            );
             if assign_back {
                 let b = back as usize;
                 inner.back = b;
@@ -1223,12 +1309,14 @@ impl Recording {
                         (next_chunk?, false)
                     } else {
                         completed += 1;
+                        let submitting = SUBMITTING.load(Acquire) != 0;
+                        let quantum = worker_quantum(thin_quantum_1(), submitting);
                         if worker
-                            && completed.is_multiple_of(WORKER_QUANTUM)
+                            && submitting
+                            && completed.is_multiple_of(quantum)
                             && inner.has_pending()
                             && !wake
                             && !self.required.load(Acquire)
-                            && SUBMITTING.load(Acquire) != 0
                             && let Ok(mut ready) = READY.try_lock()
                             && let Some(next) = handoff(&mut ready, self)
                         {
@@ -1558,9 +1646,8 @@ fn run_merged_chunk(kind: u32, recordings: &[Arc<Recording>]) -> (usize, usize) 
     while cur < end {
         if end - cur < 2 {
             let tail = &recordings[cur];
-            if tail.claim_unscheduled() {
-                tail.run_guarded();
-            }
+            // Already claimed via `try_claim_for_merge()` (`inner.scheduled = true`).
+            tail.run_guarded();
             break;
         }
         let head = &recordings[cur];
@@ -1616,7 +1703,7 @@ fn merge_submitted_slots_with_mode(
             i += 1;
             continue;
         };
-        if !first.can_merge() || !is_unique(i, first) {
+        if !is_unique(i, first) || !first.try_claim_for_merge() {
             i += 1;
             continue;
         }
@@ -1626,28 +1713,29 @@ fn merge_submitted_slots_with_mode(
             continue;
         }
         let kind = first.kind;
+        let mut run: Vec<Arc<Recording>> = vec![first.clone()];
         let mut end = i + 1;
         while end < n {
             let Some(next) = &slots[end] else {
                 break;
             };
-            if next.kind != kind || !next.can_merge() || next.has_prelude_hazard() || !is_unique(end, next) {
+            if next.kind != kind || next.has_prelude_hazard() || !is_unique(end, next) {
                 break;
             }
+            if !next.try_claim_for_merge() {
+                break;
+            }
+            run.push(next.clone());
             end += 1;
         }
-        if end - i < 2 {
-            singletons.push(first.clone());
+        if run.len() < 2 {
+            singletons.push(run.pop().unwrap());
             i = end;
             continue;
         }
-        let planned = plan_merge_chunks(end - i, mode, workers);
+        let planned = plan_merge_chunks(run.len(), mode, workers);
         for (start, stop) in planned {
-            let recs: Vec<Arc<Recording>> = slots[i + start..i + stop]
-                .iter()
-                .map(|s| s.as_ref().unwrap().clone())
-                .collect();
-            chunks.push((kind, recs));
+            chunks.push((kind, run[start..stop].to_vec()));
         }
         i = end;
     }
@@ -1661,9 +1749,8 @@ fn merge_submitted_slots_with_mode(
             merged_lists += lists;
         }
         for rec in singletons {
-            if rec.claim_unscheduled() {
-                rec.run_guarded();
-            }
+            // Already claimed via `try_claim_for_merge()` (`inner.scheduled = true`).
+            rec.run_guarded();
         }
         return (merged_runs, merged_lists);
     }
@@ -1708,10 +1795,9 @@ fn merge_submitted_slots_with_mode(
     }
 
     // Translate any singleton recordings inline while workers finish.
+    // Already claimed via `try_claim_for_merge()` (`inner.scheduled = true`).
     for rec in singletons {
-        if rec.claim_unscheduled() {
-            rec.run_guarded();
-        }
+        rec.run_guarded();
     }
 
     batch.wait();
@@ -3521,15 +3607,15 @@ mod upload_tests {
 
         let r0 = make_small();
         let r1 = make_small();
-        assert!(r0.can_merge(), "r0 should be held unscheduled");
-        assert!(r1.can_merge(), "r1 should be held unscheduled");
+        assert!(r0.is_mergeable(), "r0 should be held unscheduled");
+        assert!(r1.is_mergeable(), "r1 should be held unscheduled");
         assert_eq!(super::HELD_SMALL.with(|h| h.borrow().len()), 2);
 
         // 3rd small list with K=2 overflows r0 to READY.
         let r2 = make_small();
-        assert!(!r0.can_merge(), "r0 should have been evicted and scheduled");
-        assert!(r1.can_merge(), "r1 should remain held");
-        assert!(r2.can_merge(), "r2 should be held");
+        assert!(!r0.is_mergeable(), "r0 should have been evicted and scheduled");
+        assert!(r1.is_mergeable(), "r1 should remain held");
+        assert!(r2.is_mergeable(), "r2 should be held");
         assert_eq!(super::HELD_SMALL.with(|h| h.borrow().len()), 2);
 
         // Remove r0 from READY so we leave global state clean.
@@ -3581,8 +3667,8 @@ mod upload_tests {
         f_large.submitted = true;
 
         assert_eq!(super::HELD_SMALL.with(|h| h.borrow().len()), 0);
-        assert!(!r0.can_merge(), "r0 should be flushed to READY when large list hands over");
-        assert!(!r_large.can_merge(), "large list should be scheduled eagerly");
+        assert!(!r0.is_mergeable(), "r0 should be flushed to READY when large list hands over");
+        assert!(!r_large.is_mergeable(), "large list should be scheduled eagerly");
 
         // Clean up READY.
         super::held(&super::READY).retain(|r| !Arc::ptr_eq(r, &r0) && !Arc::ptr_eq(r, &r_large));
@@ -3694,5 +3780,129 @@ mod upload_tests {
         assert!(r_upload.has_prelude_hazard());
 
         super::HELD_SMALL.with(|h| h.borrow_mut().clear());
+    }
+
+    #[test]
+    fn parse_thin_quantum_1_and_worker_quantum_gating() {
+        assert!(!super::parse_thin_quantum_1(None));
+        assert!(!super::parse_thin_quantum_1(Some("0")));
+        assert!(!super::parse_thin_quantum_1(Some("off")));
+        assert!(!super::parse_thin_quantum_1(Some("false")));
+        assert!(super::parse_thin_quantum_1(Some("1")));
+        assert!(super::parse_thin_quantum_1(Some("on")));
+        assert!(super::parse_thin_quantum_1(Some("true")));
+        assert!(super::parse_thin_quantum_1(Some("YES")));
+
+        // Default off: always WORKER_QUANTUM (4), even while SUBMITTING != 0.
+        assert_eq!(super::worker_quantum(false, false), super::WORKER_QUANTUM);
+        assert_eq!(super::worker_quantum(false, true), super::WORKER_QUANTUM);
+        // Enabled: 4 while idle, drops to 1 while SUBMITTING != 0.
+        assert_eq!(super::worker_quantum(true, false), super::WORKER_QUANTUM);
+        assert_eq!(super::worker_quantum(true, true), 1);
+    }
+
+    #[test]
+    fn chain_small_excludes_sync_ops_and_caps_words_at_192() {
+        use std::sync::Arc;
+        super::HELD_SMALL.with(|h| h.borrow_mut().clear());
+
+        assert_eq!(super::parse_chain_small_words(None), 192);
+        assert_eq!(super::parse_chain_small_words(Some("0")), 192);
+        assert_eq!(super::parse_chain_small_words(Some("128")), 128);
+
+        // WAIT_VALUE / WRITE32 lists must never be held in HELD_SMALL.
+        let mut f_wait = super::Front::default();
+        f_wait.begin(0, std::ptr::null());
+        f_wait.put(super::Plain::WAIT_VALUE as u64, &[0, 0, 0, 0, 0]);
+        f_wait.put(super::CLOSE, &[]);
+        f_wait.closed = true;
+        let r_wait = f_wait.recording.clone().unwrap();
+        f_wait.hand_over_with(true, true, 4);
+        f_wait.submitted = true;
+        assert!(!r_wait.is_mergeable(), "WAIT_VALUE list must be scheduled eagerly");
+
+        let mut f_write = super::Front::default();
+        f_write.begin(0, std::ptr::null());
+        f_write.put(super::Plain::WRITE32 as u64, &[0, 0, 0, 0]);
+        f_write.put(super::CLOSE, &[]);
+        f_write.closed = true;
+        let r_write = f_write.recording.clone().unwrap();
+        f_write.hand_over_with(true, true, 4);
+        f_write.submitted = true;
+        assert!(!r_write.is_mergeable(), "WRITE32 list must be scheduled eagerly");
+
+        // A list exceeding 192 words must not be held in HELD_SMALL even if < chunk().
+        let mut f_med = super::Front::default();
+        f_med.begin(0, std::ptr::null());
+        // Pad words above 192 (and below chunk() = 384).
+        for _ in 0..40 {
+            f_med.put(0, &[1, 2, 3, 4]);
+        }
+        f_med.put(super::CLOSE, &[]);
+        f_med.closed = true;
+        assert!(f_med.words.len() > super::DEFAULT_CHAIN_SMALL_WORDS);
+        let r_med = f_med.recording.clone().unwrap();
+        f_med.hand_over_with(true, true, 4);
+        f_med.submitted = true;
+        assert!(!r_med.is_mergeable(), "list > 192 words must be scheduled eagerly");
+        assert_eq!(super::HELD_SMALL.with(|h| h.borrow().len()), 0);
+
+        // Clean up READY.
+        super::held(&super::READY)
+            .retain(|r| !Arc::ptr_eq(r, &r_wait) && !Arc::ptr_eq(r, &r_write) && !Arc::ptr_eq(r, &r_med));
+    }
+
+    #[test]
+    fn try_claim_for_merge_rejects_concurrent_worker_claim_race() {
+        use std::sync::{Arc, Barrier};
+        use super::{CLOSE, RESET, Recording, held};
+
+        let make_unscheduled = || {
+            let rec = Arc::new(Recording::new(0));
+            let mut words = Vec::new();
+            words.push(RESET | (1u64 << 16));
+            words.push(0);
+            words.push(CLOSE);
+            let mut inner = held(&rec.inner);
+            inner.chunks.push(words);
+            inner.advance(&rec.handed);
+            drop(inner);
+            rec
+        };
+
+        // Direct single-thread double-claim rejection.
+        let r = make_unscheduled();
+        assert!(r.try_claim_for_merge(), "first atomic merge claim must succeed");
+        assert!(!r.try_claim_for_merge(), "second merge claim must be rejected");
+        assert!(!r.claim_unscheduled(), "worker eviction claim must be rejected after merge claim");
+        r.run_guarded();
+        assert!(r.done());
+
+        // Multi-threaded race: HELD_SMALL eviction (`claim_unscheduled` + `run_guarded`)
+        // vs `merge_submitted_slots_with_mode` across 64 iterations.
+        for _ in 0..64 {
+            let recs: Vec<Arc<Recording>> = (0..4).map(|_| make_unscheduled()).collect();
+            let slots: Vec<Option<Arc<Recording>>> = recs.iter().cloned().map(Some).collect();
+            let evict_recs = recs.clone();
+            let barrier = Arc::new(Barrier::new(2));
+            let b_worker = barrier.clone();
+
+            let worker = std::thread::spawn(move || {
+                b_worker.wait();
+                for rec in evict_recs {
+                    if rec.claim_unscheduled() {
+                        rec.run_guarded();
+                    }
+                }
+            });
+
+            barrier.wait();
+            let _ = super::merge_submitted_slots_with_mode(&slots, super::MergeChunksMode::Off, 1);
+            worker.join().unwrap();
+
+            for rec in &recs {
+                assert!(rec.done(), "every raced recording must finish cleanly without double-translation");
+            }
+        }
     }
 }
