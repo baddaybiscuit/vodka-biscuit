@@ -145,7 +145,6 @@ const TURBO_PRESET_ENV: &[(&str, &str)] = &[
     ("VODKA_THIN_BACKLOG_PRIO", "1"),
     ("VODKA_SUBMIT_PIPE", "1"),
     ("VODKA_PREP_AT_CLOSE", "1"),
-    ("VODKA_HOT_SHADER_OPT", "1"),
 ];
 
 fn apply_turbo_preset(child: &mut Command, has_user_env: impl Fn(&str) -> bool) {
