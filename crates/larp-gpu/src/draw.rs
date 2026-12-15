@@ -14215,47 +14215,10 @@ impl Drop for ShadingRate {
 }
 
 impl State {
-    // Each FinalGather tile occupies at least one DWORD and produces at most eight groups.
-    // Sum all possible input buffers rather than guessing a tile slot from the output resolution.
-    fn final_gather_groups(&self, pipeline: &HostPipeline, hash: &str) -> Option<u64> {
-        if !matches!(hash, "2dc364df5d3278b8" | "940c2635dc1312f4") {
-            return None;
-        }
-        let stage = pipeline.stages.first()?.translated();
-        if stage.replaced {
-            return None;
-        }
-        let mut bytes = 0u64;
-        for u in &stage.used {
-            if !matches!(u.kind, ResourceType::Srv | ResourceType::Uav) {
-                continue;
-            }
-            if u.root != RootType::Table {
-                return None;
-            }
-            let &Root::Table(table) = self.roots_ref(true).get(usize::from(u.slot))? else { return None };
-            let handle = table.checked_add(u64::from(u.table_offset_dwords) * 4)?;
-            let heap = self.heap_of(handle)?;
-            if heap.handle(heap.index(handle)?)? != handle {
-                return None;
-            }
-            let view = crate::descriptor::view(handle)?;
-            if view.is_buffer() {
-                let (_, len) = crate::descriptor::host::buffer_range(&view)?;
-                if len == 0 {
-                    return None;
-                }
-                bytes = bytes.checked_add(len)?;
-            } else {
-                // An unresolved buffer or null descriptor cannot establish a capacity.
-                match view {
-                    View::Shader(r, Some(d)) if r != 0 && d[1] > 1 => {}
-                    View::Unordered(r, _, Some(d)) if r != 0 && d[1] > 1 => {}
-                    _ => return None,
-                }
-            }
-        }
-        bytes.div_ceil(4).checked_mul(8)
+    // Retain all six indirect split parts for FinalGather until the producer's
+    // tile-buffer capacity is verified; keep the independently derived water split.
+    fn final_gather_groups(&self, _pipeline: &HostPipeline, _hash: &str) -> Option<u64> {
+        None
     }
 
     fn begin_vrs(&self, list: &HostList) -> Option<ShadingRate> {
