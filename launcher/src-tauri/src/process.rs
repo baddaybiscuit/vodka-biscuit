@@ -411,6 +411,8 @@ const TURBO_PRESET_ENV: &[(&str, &str)] = &[
     ("VODKA_FAST_PRESENT_ASYNC", "1"),
     ("VODKA_THIN_QUANTUM_1", "1"),
     ("VODKA_CHAIN_SMALL_LISTS", "1"),
+    ("VODKA_TLAS_REFIT", "1"),
+    ("VODKA_SENDPREP_SPLIT_READBACK", "1"),
 ];
 
 fn apply_turbo_preset(child: &mut Command, has_user_env: impl Fn(&str) -> bool) {
