@@ -1622,6 +1622,16 @@ fn card_copy_barriers_before(
     dst: *mut core::ffi::c_void,
     dst_was_readable: bool,
 ) -> ([Buffer; 2], usize) {
+    card_copy_barriers_before_with(compute, src, true, dst, dst_was_readable)
+}
+
+fn card_copy_barriers_before_with(
+    compute: bool,
+    src: Option<*mut core::ffi::c_void>,
+    src_allows_uav: bool,
+    dst: *mut core::ffi::c_void,
+    dst_was_readable: bool,
+) -> ([Buffer; 2], usize) {
     let shader_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
     // Graphics root/table descriptors use DATA_STATIC_WHILE_SET_AT_EXECUTE, which
     // requires SYNC_DRAW on direct lists in addition to shader/compute stages.
@@ -1629,8 +1639,13 @@ fn card_copy_barriers_before(
     // Scope source waits strictly to GPU buffer writers (UAV shaders, ClearUAV,
     // prior copies) — never SYNC_ALL / ACCESS_COMMON, which drains graphics
     // RTV/DSV/OM/RT stages and flushes all caches on every snapshot copy.
-    let writer_sync = shader_sync | SYNC_CLEAR_UAV | SYNC_COPY;
-    let writer_access = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST;
+    // D3D12 forbids BARRIER_ACCESS_UNORDERED_ACCESS on buffers created without
+    // ALLOW_UNORDERED_ACCESS (e.g. UPLOAD / ReBAR / staging buffers).
+    let (writer_sync, writer_access) = if src_allows_uav {
+        (shader_sync | SYNC_CLEAR_UAV | SYNC_COPY, ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST)
+    } else {
+        (SYNC_COPY, ACCESS_COPY_DEST)
+    };
     let mut barriers = [Buffer {
         sync: [0, 0],
         access: [0, 0],
@@ -1667,12 +1682,24 @@ fn card_copy_barriers_after(
     src: Option<*mut core::ffi::c_void>,
     dst: *mut core::ffi::c_void,
 ) -> ([Buffer; 2], usize) {
+    card_copy_barriers_after_with(compute, src, true, dst)
+}
+
+fn card_copy_barriers_after_with(
+    compute: bool,
+    src: Option<*mut core::ffi::c_void>,
+    src_allows_uav: bool,
+    dst: *mut core::ffi::c_void,
+) -> ([Buffer; 2], usize) {
     let shader_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
     let dst_read_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_DRAW | SYNC_ALL_SHADING };
     // CopyBufferRegion only reads `src`; only subsequent GPU buffer writes need
     // WAR ordering after `SYNC_COPY`, never a full-GPU SYNC_ALL / ACCESS_COMMON stall.
-    let writer_sync = shader_sync | SYNC_CLEAR_UAV | SYNC_COPY;
-    let writer_access = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST;
+    let (writer_sync, writer_access) = if src_allows_uav {
+        (shader_sync | SYNC_CLEAR_UAV | SYNC_COPY, ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST)
+    } else {
+        (SYNC_COPY, ACCESS_COPY_DEST)
+    };
     let mut barriers = [Buffer {
         sync: [SYNC_COPY, dst_read_sync],
         access: [ACCESS_COPY_DEST, ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE],
@@ -1694,6 +1721,14 @@ fn card_copy_barriers_after(
     (barriers, count)
 }
 
+#[inline]
+fn resource_allows_uav(resource: &ID3D12Resource) -> bool {
+    // SAFETY: valid D3D12 resource reference.
+    unsafe { resource.GetDesc().Flags }.contains(
+        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    )
+}
+
 /// Scoped enhanced buffer barriers before copying a GPU shadow into the list's
 /// private `card_constants` slab (`HostList::card_constants_at` /
 /// `HostList::card_srv_padded`).
@@ -1709,9 +1744,11 @@ pub(crate) fn card_copy_before(
     dst: &ID3D12Resource,
     dst_was_readable: bool,
 ) {
-    let (barriers, count) = card_copy_barriers_before(
+    let src_allows_uav = src.is_some_and(resource_allows_uav);
+    let (barriers, count) = card_copy_barriers_before_with(
         list.compute,
         src.map(Interface::as_raw),
+        src_allows_uav,
         dst.as_raw(),
         dst_was_readable,
     );
@@ -1728,9 +1765,11 @@ pub(crate) fn card_copy_after(
     src: Option<&ID3D12Resource>,
     dst: &ID3D12Resource,
 ) {
-    let (barriers, count) = card_copy_barriers_after(
+    let src_allows_uav = src.is_some_and(resource_allows_uav);
+    let (barriers, count) = card_copy_barriers_after_with(
         list.compute,
         src.map(Interface::as_raw),
+        src_allows_uav,
         dst.as_raw(),
     );
     record_buffers(list, &barriers[..count]);
