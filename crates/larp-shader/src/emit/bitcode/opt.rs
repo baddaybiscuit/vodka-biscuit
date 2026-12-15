@@ -893,6 +893,9 @@ impl Module {
             }
             self.narrow_raw_loads();
         }
+        if super::super::aligned_raw_loads() {
+            self.upgrade_raw_buffer_alignment();
+        }
         if passes & DEAD != 0 {
             self.drop_dead();
             self.dedup_barriers();
@@ -945,14 +948,20 @@ impl Module {
                         last = Some((pos, mode));
                     }
                 } else {
+                    let tgsm_only_prev = super::super::wave64_fast_forms()
+                        && last.is_some_and(|(_, prev_mode)| (prev_mode & (2 | 4)) == 0);
                     let sync_break = match &self.insts[inst_idx as usize].op {
                         Op::Load(..) | Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
                         Op::Call(f, _) => {
-                            self.funcs[*f as usize].name == "dx.op.barrier"
-                                || matches!(
-                                    self.class(&effects, inst_idx),
-                                    Effect::Reads | Effect::Writes
-                                )
+                            if self.funcs[*f as usize].name == "dx.op.barrier" {
+                                true
+                            } else {
+                                match self.class(&effects, inst_idx) {
+                                    Effect::Writes => true,
+                                    Effect::Reads => !tgsm_only_prev,
+                                    _ => false,
+                                }
+                            }
                         }
                         _ => false,
                     };
@@ -970,6 +979,67 @@ impl Module {
                 });
             }
             self.blocks[b].body = body;
+        }
+    }
+
+    /// `VODKA_ALIGNED_RAW_LOADS=1`: conservatively upgrade `rawBufferLoad` /
+    /// `rawBufferStore` alignment from `4` to `16` (4-dword access with provably
+    /// 16-byte aligned byte offset) or `8` (2/3/4-dword access with provably
+    /// 8-byte aligned byte offset). Falls back to existing alignment whenever
+    /// alignment cannot be proven for every lane.
+    fn upgrade_raw_buffer_alignment(&mut self) {
+        let mut updates: Vec<(u32, usize, u32)> = Vec::new();
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                let Op::Call(f, ref args) = self.insts[id as usize].op else {
+                    continue;
+                };
+                let (align_idx, mask_v, index_v, elem_off) =
+                    match self.funcs[f as usize].name.as_str() {
+                        "dx.op.rawBufferLoad.i32" | "dx.op.rawBufferLoad.f32"
+                            if args.len() == 6 =>
+                        {
+                            (5usize, args[4], args[2], args[3])
+                        }
+                        "dx.op.rawBufferStore.i32" | "dx.op.rawBufferStore.f32"
+                            if args.len() == 10 =>
+                        {
+                            (9usize, args[8], args[2], args[3])
+                        }
+                        _ => continue,
+                    };
+                if !self.undef_value(elem_off) || self.undef_value(index_v) {
+                    continue;
+                }
+                let width = match self.int_k(mask_v) {
+                    Some((8, 3)) => 2u32,
+                    Some((8, 7)) => 3u32,
+                    Some((8, 15)) => 4u32,
+                    _ => continue,
+                };
+                let Some((32, cur_align)) = self.int_k(args[align_idx]) else {
+                    continue;
+                };
+                if cur_align < 4 {
+                    continue;
+                }
+                let target_align = if width == 4 && self.low_bits_zero(index_v, 4, 8) {
+                    16u32
+                } else if width >= 2 && self.low_bits_zero(index_v, 3, 8) {
+                    8u32
+                } else {
+                    4u32
+                };
+                if u64::from(target_align) > cur_align {
+                    updates.push((id, align_idx, target_align));
+                }
+            }
+        }
+        for (id, align_idx, target_align) in updates {
+            let align_v = self.i32(target_align);
+            if let Op::Call(_, ref mut args) = self.insts[id as usize].op {
+                args[align_idx] = align_v;
+            }
         }
     }
 
@@ -2190,6 +2260,13 @@ impl Module {
             Some(&Op::Bin(Bin::Add | Bin::Sub | Bin::Or | Bin::Xor, a, b))
             | Some(&Op::Select(_, a, b)) => aligned(a) && aligned(b),
             Some(&Op::Bin(Bin::And, a, b)) => aligned(a) || aligned(b),
+            Some(Op::Call(f, args))
+                if self.funcs[*f as usize].name == "dx.op.binary.i32"
+                    && args.len() == 3
+                    && matches!(self.int_k(args[0]), Some((32, 38 | 40))) =>
+            {
+                aligned(args[1]) && aligned(args[2])
+            }
             _ => false,
         }
     }
@@ -5512,6 +5589,7 @@ impl Module {
             off: u32,
             width: u32,
             addr: V,
+            align: u32,
         }
 
         let mut any_changed = false;
@@ -5542,7 +5620,15 @@ impl Module {
                 ) {
                     continue;
                 }
-                if self.int_k(*align_v) != Some((32, 4)) {
+                let Some((32, align_k)) = self.int_k(*align_v) else {
+                    continue;
+                };
+                let align_ok = if super::super::aligned_raw_loads() {
+                    matches!(align_k, 4 | 8 | 16)
+                } else {
+                    align_k == 4
+                };
+                if !align_ok {
                     continue;
                 }
                 let Some((8, mask_bits)) = self.int_k(*mask_v) else {
@@ -5572,6 +5658,7 @@ impl Module {
                         off,
                         width,
                         addr: *index,
+                        align: align_k as u32,
                     });
             }
             if by_key.is_empty() {
@@ -5698,9 +5785,18 @@ impl Module {
                         continue;
                     };
 
+                    let merged_align = if super::super::aligned_raw_loads() {
+                        let min_align = run.iter().map(|c| c.align).min().unwrap_or(4);
+                        Some(self.i32(min_align))
+                    } else {
+                        None
+                    };
                     if let Op::Call(_, ref mut args) = self.insts[min_cand.inst as usize].op {
                         args[2] = wide_addr;
                         args[4] = wide_mask;
+                        if let Some(a) = merged_align {
+                            args[5] = a;
+                        }
                     }
                     if min_cand.pos != first_pos {
                         removed[min_cand.pos] = true;
@@ -5827,7 +5923,15 @@ impl Module {
                 ) {
                     continue;
                 }
-                if self.int_k(*align_v) != Some((32, 4)) {
+                let Some((32, align_k)) = self.int_k(*align_v) else {
+                    continue;
+                };
+                let align_ok = if super::super::aligned_raw_loads() {
+                    matches!(align_k, 4 | 8 | 16)
+                } else {
+                    align_k == 4
+                };
+                if !align_ok {
                     continue;
                 }
                 let Some((8, mask_bits)) = self.int_k(*mask_v) else {
@@ -14619,5 +14723,221 @@ mod pr3145_tests {
         assert_eq!(count_heap_handles_in_block(&s_loop.m, b_else), 1);
 
         TEST_HANDLE_DISTANCE.set(None);
+    }
+
+    #[test]
+    fn wave_l5_switches_default_off_and_in_cache_key() {
+        assert!(crate::SWITCHES.contains(&"VODKA_ALIGNED_RAW_LOADS"));
+        assert!(crate::SWITCHES.contains(&"VODKA_WAVE64_FAST_FORMS"));
+        assert!(
+            !crate::emit::aligned_raw_loads(),
+            "VODKA_ALIGNED_RAW_LOADS must default off"
+        );
+        assert!(
+            !crate::emit::wave64_fast_forms(),
+            "VODKA_WAVE64_FAST_FORMS must default off"
+        );
+    }
+
+    #[test]
+    fn aligned_raw_loads_upgrades_provable_16_and_8_and_falls_back_to_4() {
+        use crate::emit::shader::Shader;
+
+        let build = || {
+            let mut s = Shader::new(false);
+            let e = s.entry;
+            let i32t = s.t.i32;
+            let tid = s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+            let k0_i1 = s.m.bool(false);
+            let k0 = s.m.i32(0);
+            let k2 = s.m.i32(2);
+            let k3 = s.m.i32(3);
+            let k4 = s.m.i32(4);
+            let k8 = s.m.i32(8);
+            let k32 = s.m.i32(32);
+            let undef = s.m.undef(i32t);
+            let m2 = s.m.i8(3);
+            let m4 = s.m.i8(15);
+            let h = s.op(
+                e,
+                "createHandleFromHeap",
+                Attr::ReadNone,
+                s.t.handle,
+                218,
+                &[k0, k0_i1, k0_i1],
+            );
+
+            // 1. 4-dword load with (tid << 4) + 32 -> provably 16-byte aligned (even through 2GB umin clamp)
+            let sh4 = s.m.bin(e, Bin::Shl, tid, k4);
+            let addr16 = s.m.bin(e, Bin::Add, sh4, k32);
+            let l16 = s.op(
+                e,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h, addr16, undef, m4, k4],
+            );
+
+            // 2. 2-dword load with (tid << 3) + 8 -> provably 8-byte aligned
+            let sh3 = s.m.bin(e, Bin::Shl, tid, k3);
+            let addr8 = s.m.bin(e, Bin::Add, sh3, k8);
+            let l8_w2 = s.op(
+                e,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h, addr8, undef, m2, k4],
+            );
+
+            // 3. 4-dword load with (tid << 3) + 8 -> only 8-byte aligned (must upgrade to 8, NOT 16)
+            let l8_w4 = s.op(
+                e,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h, addr8, undef, m4, k4],
+            );
+
+            // 4. 4-dword load with (tid << 2) + 4 -> only 4-byte aligned (must stay 4)
+            let sh2 = s.m.bin(e, Bin::Shl, tid, k2);
+            let addr4 = s.m.bin(e, Bin::Add, sh2, k4);
+            let l4_w4 = s.op(
+                e,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h, addr4, undef, m4, k4],
+            );
+
+            // 5. 4-dword store with (tid << 4) -> provably 16-byte aligned
+            let f0 = s.m.extract(e, l16, 0);
+            let f1 = s.m.extract(e, l8_w2, 0);
+            let f2 = s.m.extract(e, l8_w4, 0);
+            let f3 = s.m.extract(e, l4_w4, 0);
+            let st16 = s.op(
+                e,
+                "rawBufferStore.f32",
+                Attr::NoUnwind,
+                s.t.void,
+                140,
+                &[h, sh4, undef, f0, f1, f2, f3, m4, k4],
+            );
+
+            s.m.terminate(e, Term::Ret);
+            (s, l16, l8_w2, l8_w4, l4_w4, st16)
+        };
+
+        let get_align = |m: &Module, v: V, idx: usize| -> u64 {
+            let V::Inst(id) = v else { panic!("expected inst") };
+            let Op::Call(_, ref args) = m.insts[id as usize].op else {
+                panic!("expected call");
+            };
+            m.int_k(args[idx]).expect("const align").1
+        };
+
+        // Default OFF: no upgrade
+        let (mut s_off, l16, l8_w2, l8_w4, l4_w4, st16) = build();
+        crate::emit::with_aligned_raw_loads(false, || {
+            s_off.m.optimise(0);
+        });
+        assert_eq!(get_align(&s_off.m, l16, 5), 4);
+        assert_eq!(get_align(&s_off.m, l8_w2, 5), 4);
+        assert_eq!(get_align(&s_off.m, l8_w4, 5), 4);
+        assert_eq!(get_align(&s_off.m, l4_w4, 5), 4);
+        assert_eq!(get_align(&s_off.m, st16, 9), 4);
+
+        // VODKA_ALIGNED_RAW_LOADS=1: provable 16 / 8 upgrade, unprovable stays 4
+        let (mut s_on, l16, l8_w2, l8_w4, l4_w4, st16) = build();
+        crate::emit::with_aligned_raw_loads(true, || {
+            s_on.m.optimise(0);
+        });
+        assert_eq!(get_align(&s_on.m, l16, 5), 16);
+        assert_eq!(get_align(&s_on.m, l8_w2, 5), 8);
+        assert_eq!(get_align(&s_on.m, l8_w4, 5), 8);
+        assert_eq!(get_align(&s_on.m, l4_w4, 5), 4);
+        assert_eq!(get_align(&s_on.m, st16, 9), 16);
+    }
+
+    #[test]
+    fn wave64_fast_forms_tgsm_dedup_barriers_across_srv_reads() {
+        use crate::emit::shader::Shader;
+
+        let count_barriers = |m: &Module| -> usize {
+            m.blocks
+                .iter()
+                .flat_map(|b| b.body.iter())
+                .filter(|&&id| m.barrier_mode(id).is_some())
+                .count()
+        };
+
+        let build = |mode: u32, with_lds_store: bool| {
+            let mut s = Shader::new(false);
+            s.lds_dwords = 4;
+            let e = s.entry;
+            let i32t = s.t.i32;
+            let k0 = s.m.i32(0);
+            let k0_i1 = s.m.bool(false);
+            let k4 = s.m.i32(4);
+            let undef = s.m.undef(i32t);
+            let m1 = s.m.i8(1);
+            let mode_v = s.m.i32(mode);
+            let h = s.op(
+                e,
+                "createHandleFromHeap",
+                Attr::ReadNone,
+                s.t.handle,
+                218,
+                &[k0, k0_i1, k0_i1],
+            );
+
+            s.op(e, "barrier", Attr::NoDuplicate, s.t.void, 80, &[mode_v]);
+            // Global SRV read between two barriers
+            let ld = s.op(
+                e,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h, k0, undef, m1, k4],
+            );
+            let val_f = s.m.extract(e, ld, 0);
+            let val = s.m.cast(e, Cast::Bitcast, val_f, i32t);
+            if with_lds_store {
+                let lds = s.lds();
+                let ptr = s.m.element(e, lds, k0);
+                s.m.store(e, ptr, val);
+            }
+            s.op(e, "barrier", Attr::NoDuplicate, s.t.void, 80, &[mode_v]);
+            // Keep `val` live
+            let lds = s.lds();
+            let ptr = s.m.element(e, lds, k0);
+            s.m.store(e, ptr, val);
+            s.m.terminate(e, Term::Ret);
+            s
+        };
+
+        // TGSM-only barrier (mode = 9 = 1 | 8) with only SRV read between them:
+        // OFF -> keeps 2 barriers; ON -> deduplicates to 1 barrier.
+        let mut s_off = build(9, false);
+        crate::emit::with_wave64_fast_forms(false, || s_off.m.dedup_barriers());
+        assert_eq!(count_barriers(&s_off.m), 2);
+
+        let mut s_on = build(9, false);
+        crate::emit::with_wave64_fast_forms(true, || s_on.m.dedup_barriers());
+        assert_eq!(count_barriers(&s_on.m), 1);
+
+        // TGSM-only barrier with an LDS store between them: MUST keep 2 barriers even when ON.
+        let mut s_lds = build(9, true);
+        crate::emit::with_wave64_fast_forms(true, || s_lds.m.dedup_barriers());
+        assert_eq!(count_barriers(&s_lds.m), 2);
+
+        // Device/UAV barrier (mode = 11 = 1 | 2 | 8) with SRV read between them: MUST keep 2 barriers.
+        let mut s_uav = build(11, false);
+        crate::emit::with_wave64_fast_forms(true, || s_uav.m.dedup_barriers());
+        assert_eq!(count_barriers(&s_uav.m), 2);
     }
 }
