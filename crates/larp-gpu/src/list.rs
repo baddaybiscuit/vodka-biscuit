@@ -259,12 +259,18 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 /// All parts in recording order. Queue planning and synchronous execution
 /// finish using the returned references before the title can reset the list.
 pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
+    let mut hosts = Vec::new();
+    append_hosts(this, &mut hosts);
+    hosts
+}
+
+pub(crate) fn append_hosts<'a>(this: This, hosts: &mut Vec<&'a crate::host::HostList>) {
     if this.is_null() {
-        return Vec::new();
+        return;
     }
     let mut list = locked_recording(this);
     list.borrowed = true;
-    list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).map(borrowed_host).collect()
+    hosts.extend(list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).map(borrowed_host));
 }
 
 pub(crate) fn has_setup_sync(this: This) -> bool {

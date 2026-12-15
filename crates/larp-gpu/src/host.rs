@@ -6668,11 +6668,8 @@ fn plan_card_order(
         let met = items.iter().filter(|t| t.kind == CardKind::Fill && any_written(t.from, t.to)).count();
         FILL_LATE[3].fetch_add(met as u64, Ordering::Relaxed);
     }
-    let one_owner = |from: usize, to: usize| -> Option<usize> {
-        let mut owners = by_copy.iter().filter(|&&(_, a, b)| a < to && from < b).map(|&(o, _, _)| o);
-        let first = owners.next()?;
-        owners.all(|o| o == first).then_some(first)
-    };
+    let ranges = sendprep::Owners::new(by_copy);
+    let one_owner = |from, to| ranges.one_owner(from, to);
     // (Not the fed heap: the layer puts no copy of its own into it.)
     let usable = |c: &crate::shadow::Shadow, from: usize, len: usize| {
         !c.writes_stay() && c.offset_in(from as u64).is_some() && c.left(from as u64) >= len as u64
@@ -6730,7 +6727,7 @@ fn plan_card_order(
                     if !usable(&source, src, len) || !usable(&dest, dst, len) || key(&source) == key(&dest) {
                         return Err("the fed heap's copy, too short, or the same copy");
                     }
-                    if by_copy.iter().any(|&(o, a, b)| a < src + len && src < b && o != key(&source)) {
+                    if ranges.other(key(&source), src, src + len) {
                         return Err("another copy's shaders write its source");
                     }
                     // The other steps over the destination's bytes. One before
@@ -6812,7 +6809,7 @@ fn plan_card_order(
                 }
                 let (from, to) = (t.from, t.to);
                 let mine = t.shadow_ptr;
-                if !touches_other(written, by_copy, mine, from, to) {
+                if !any_written(from, to) || !ranges.other(mine, from, to) {
                     continue;
                 }
                 let Some(copy) = clone_step_shadow(runs, t.list, t.step_idx) else {
@@ -6827,12 +6824,12 @@ fn plan_card_order(
                     // CPU writes nothing there that the card copy wrote.
                     let mut pieces = Vec::new();
                     let mut sources = Vec::new();
-                    for &(o, a, b) in by_copy.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
+                    for (o, a, b) in ranges.overlaps(from, to).filter(|&(o, _, _)| o != mine) {
                         let (a, b) = (a.max(from), b.min(to));
                         if o == 0 {
                             return Err("a read-back writes those bytes");
                         }
-                        if by_copy.iter().any(|&(p, c, d)| p != o && c < b && a < d) {
+                        if ranges.other(o, a, b) {
                             return Err("two copies' shaders write the same bytes");
                         }
                         let source = owners.get(&o).cloned().ok_or("the writing flight is being landed")?;

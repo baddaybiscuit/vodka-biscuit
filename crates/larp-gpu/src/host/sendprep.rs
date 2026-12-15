@@ -254,7 +254,7 @@ type TextureWrites = smallvec::SmallVec<[usize; 32]>;
 /// refresh followed by card copies closes them as that copy's writes).
 fn summary(
     hosts: &[&super::HostList],
-    line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>,
+    line: Option<Snapshot<'_>>,
     textures: &mut TextureWrites,
 ) -> Summary {
     let mut s = Summary::default();
@@ -273,13 +273,13 @@ fn summary(
 /// `VODKA_PREP_AT_CLOSE` (default off; `1`/`on`/`true`/`yes`): the facts of a
 /// title list that cannot change after it closes are gathered by the thread
 /// that closes it, and submission planning merges them.
-fn parse_prep_at_close(raw: Option<&str>) -> bool {
+fn parse_switch(raw: Option<&str>) -> bool {
     matches!(raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1" | "on" | "true" | "yes"))
 }
 
 pub(super) fn prep_at_close() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_prep_at_close(std::env::var("VODKA_PREP_AT_CLOSE").ok().as_deref()))
+    *ON.get_or_init(|| parse_switch(std::env::var("VODKA_PREP_AT_CLOSE").ok().as_deref()))
 }
 
 /// One host list's line-independent summary, made at its close. `key` is the
@@ -325,6 +325,74 @@ pub(super) fn prepare(d: &super::Deferred) -> Prepared {
     Prepared { key: extent(d), summary, textures, refreshes, touch }
 }
 
+fn indexed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_switch(std::env::var("VODKA_SENDPREP_INDEX").ok().as_deref()))
+}
+
+type Range = (usize, usize, usize);
+type Snapshot<'a> = (&'a [(usize, usize)], &'a Owners<'a>);
+
+/// Borrow only the current immutable snapshot. Each entry stores the original
+/// position and the greatest end through that position in start order.
+pub(super) struct Owners<'a> {
+    ranges: &'a [Range],
+    sorted: Vec<(usize, usize)>,
+}
+
+impl<'a> Owners<'a> {
+    pub(super) fn new(ranges: &'a [Range]) -> Self {
+        Self::build(ranges, indexed())
+    }
+
+    fn build(ranges: &'a [Range], enabled: bool) -> Self {
+        let mut sorted = Vec::new();
+        if enabled && ranges.len() >= 64 {
+            sorted.extend((0..ranges.len()).map(|i| (i, 0)));
+            sorted.sort_unstable_by_key(|&(i, _)| ranges[i].1);
+            let mut end = 0;
+            for (i, max_end) in &mut sorted {
+                end = end.max(ranges[*i].2);
+                *max_end = end;
+            }
+        }
+        Self { ranges, sorted }
+    }
+
+    fn hits(&self, from: usize, to: usize) -> impl Iterator<Item = usize> + '_ {
+        let hi = self.sorted.partition_point(|&(i, _)| self.ranges[i].1 < to);
+        let lo = self.sorted[..hi].partition_point(|&(_, end)| end <= from);
+        (lo..hi).map(|j| self.sorted[j].0).filter(move |&i| self.ranges[i].2 > from)
+    }
+
+    pub(super) fn overlaps(&self, from: usize, to: usize) -> impl Iterator<Item = Range> + '_ {
+        let linear = if self.sorted.is_empty() { self.ranges } else { &[] };
+        let mut ids: smallvec::SmallVec<[usize; 8]> = self.hits(from, to).collect();
+        ids.sort_unstable();
+        linear.iter().copied().filter(move |&(_, a, b)| a < to && from < b)
+            .chain(ids.into_iter().map(|i| self.ranges[i]))
+    }
+
+    // Unanimity is independent of traversal order. Avoid sorting or buffering hits.
+    pub(super) fn one_owner(&self, from: usize, to: usize) -> Option<usize> {
+        fn unique(mut owners: impl Iterator<Item = usize>) -> Option<usize> {
+            let first = owners.next()?;
+            owners.all(|o| o == first).then_some(first)
+        }
+        if self.sorted.is_empty() {
+            return unique(self.ranges.iter().filter(|&&(_, a, b)| a < to && from < b).map(|r| r.0));
+        }
+        unique(self.hits(from, to).map(|i| self.ranges[i].0))
+    }
+
+    pub(super) fn other(&self, mine: usize, from: usize, to: usize) -> bool {
+        if self.sorted.is_empty() {
+            return self.ranges.iter().any(|&(o, a, b)| o != mine && a < to && from < b);
+        }
+        self.hits(from, to).any(|i| self.ranges[i].0 != mine)
+    }
+}
+
 impl Summary {
     fn deferred_touch(&self) -> super::DeferredTouch {
         super::DeferredTouch {
@@ -338,7 +406,7 @@ impl Summary {
         }
     }
 
-    fn take_prepared(&mut self, p: &Prepared, line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>) {
+    fn take_prepared(&mut self, p: &Prepared, line: Option<Snapshot<'_>>) {
         self.weight += p.summary.weight;
         self.run |= p.summary.run;
         self.reads.extend_from_slice(&p.summary.reads);
@@ -356,13 +424,13 @@ impl Summary {
         mine: usize,
         from: usize,
         to: usize,
-        (w, by): (&[(usize, usize)], &[(usize, usize, usize)]),
+        (w, by): Snapshot<'_>,
     ) {
-        if super::touches_other(w, by, mine, from, to) {
+        if super::touches(w, from, to) && by.other(mine, from, to) {
             // This may update a GPU-visible copy during
             // preparation, ahead of every list in the group.
             self.title_writes.push((from, to));
-            for &(o, a, b) in by.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
+            for (o, a, b) in by.overlaps(from, to).filter(|&(o, _, _)| o != mine) {
                 self.writes.push((o, a.max(from), b.min(to)));
             }
         }
@@ -372,7 +440,7 @@ impl Summary {
 fn add_host(
     s: &mut Summary,
     d: &super::Deferred,
-    line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>,
+    line: Option<Snapshot<'_>>,
     textures: &mut TextureWrites,
 ) {
     use super::Step;
@@ -442,8 +510,9 @@ impl Prefix {
 /// Whether `copy`'s refresh of `[from, to)` meets a write of another copy
 /// (owner 0, a read-back or a card copy of unknown copy, is another to every
 /// copy: a copy is never at address 0).
-fn meets_other(p: &Prefix, copy: usize, from: usize, to: usize) -> bool {
-    super::touches_other(&p.written, &p.by_copy, copy, from, to)
+fn meets_other<'a>(p: &'a Prefix, owners: &std::cell::OnceCell<Owners<'a>>, copy: usize, from: usize, to: usize) -> bool {
+    super::touches(&p.written, from, to)
+        && owners.get_or_init(|| Owners::new(&p.by_copy)).other(copy, from, to)
 }
 
 /// Why `rest` is not closed against the prefix `p`, if it is not.
@@ -457,10 +526,11 @@ fn rest_reason(p: &Prefix, rest: &[Summary]) -> Option<usize> {
     if p.written.is_empty() {
         return None;
     }
+    let owners = std::cell::OnceCell::new();
     for s in rest {
         for &(copy, a, b, kind) in &s.reads {
             let hit = match kind {
-                K_REFRESH => meets_other(p, copy, a, b),
+                K_REFRESH => meets_other(p, &owners, copy, a, b),
                 _ => super::touches(&p.written, a, b),
             };
             if hit {
@@ -568,22 +638,60 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
         add(CUT_TWICE, 1);
         return Plan { cuts: Cuts::Fallback, hosts: Vec::new(), summaries: Vec::new() };
     }
-    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-    let counts: Vec<usize> = hosts.iter().map(Vec::len).collect();
-    let (written, by_copy) = {
-        let line = super::line();
-        (line.written.clone(), line.by_copy.clone())
+    // Return only cleared storage to TLS, never a list reference or a live snapshot.
+    #[derive(Default)]
+    struct Scratch {
+        hosts: Vec<&'static super::HostList>,
+        written: Vec<(usize, usize)>,
+        by_copy: Vec<Range>,
+    }
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Scratch> = Default::default();
+    }
+    let reuse = indexed();
+    let mut scratch = if reuse { SCRATCH.take() } else { Scratch::default() };
+    let nested: Vec<_> = if reuse {
+        Vec::new()
+    } else {
+        lists.iter().map(|&l| crate::list::host_lists_of(l)).collect()
     };
+    let counts: Vec<_> = if reuse {
+        lists.iter().map(|&list| {
+            let start = scratch.hosts.len();
+            crate::list::append_hosts(list, &mut scratch.hosts);
+            scratch.hosts.len() - start
+        }).collect()
+    } else {
+        nested.iter().map(Vec::len).collect()
+    };
+    {
+        let line = super::line();
+        scratch.written.clone_from(&line.written);
+        scratch.by_copy.clone_from(&line.by_copy);
+    }
+    let owners = Owners::new(&scratch.by_copy);
+    let mut offset = 0;
     let mut textures = TextureWrites::new();
     let mut tex_ends = smallvec::SmallVec::<[usize; 32]>::with_capacity(lists.len());
-    let sums: Vec<Summary> = lists.iter().zip(&hosts).map(|(&list, hosts)| {
-        let mut summary = summary(hosts, Some((&written, &by_copy)), &mut textures);
+    let sums: Vec<Summary> = lists.iter().zip(&counts).enumerate().map(|(i, (&list, &count))| {
+        let hosts = if reuse { &scratch.hosts[offset..offset + count] } else { &nested[i][..] };
+        offset += count;
+        let mut summary = summary(hosts, Some((&scratch.written, &owners)), &mut textures);
         tex_ends.push(textures.len());
         // Keep setup syncs in the first group because they order the whole
         // submission behind earlier work on the other queue.
         summary.run |= crate::list::has_setup_sync(list);
         summary
     }).collect();
+    drop(owners);
+    if reuse && scratch.hosts.capacity() <= 4096 && scratch.written.capacity() <= 8192
+        && scratch.by_copy.capacity() <= 8192
+    {
+        scratch.hosts.clear();
+        scratch.written.clear();
+        scratch.by_copy.clear();
+        SCRATCH.set(scratch);
+    }
     // Check at the last planning step under host.submitted, after releasing
     // line and every deferred lock. Never hold the registry across submit.
     let cuts = cut_bounds_with_options(
@@ -1052,6 +1160,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sendprep_index_switch() {
+        for raw in [None, Some("0"), Some("off"), Some(""), Some("2")] {
+            assert!(!parse_switch(raw));
+        }
+        assert!(parse_switch(Some("1")));
+        assert!(parse_switch(Some(" TRUE ")));
+    }
+
+    #[test]
+    fn indexed_owners_match_linear_across_snapshots() {
+        let mut by = vec![(2, 10, 20), (1, 20, 30), (0, 0, 500), (2, 10, 20)];
+        for n in [4, 63, 64, 1024] {
+            by.extend((by.len()..n).map(|i| {
+                let start = (i * 71) % 400;
+                (i % 7, start, start + 1 + i % 17)
+            }));
+            let slow = Owners::build(&by, false);
+            let fast = Owners::build(&by, true);
+            assert_eq!(fast.sorted.is_empty(), n < 64);
+            for from in 0..502 {
+                let to = from + 10;
+                let expected: Vec<_> = slow.overlaps(from, to).collect();
+                assert_eq!(fast.overlaps(from, to).collect::<Vec<_>>(), expected);
+                assert_eq!(fast.one_owner(from, to), slow.one_owner(from, to));
+                for mine in [0, 1, 2, 7] {
+                    assert_eq!(fast.other(mine, from, to), slow.other(mine, from, to));
+                }
+            }
+        }
+        // Re-plan the same prepared refresh after a landing changes ownership.
+        let mut prepared = prepare(&super::super::Deferred::default());
+        prepared.refreshes.push((2, 10, 20));
+        for owner in [1, 2, 0] {
+            let ranges = vec![(owner, 10, 20); 80];
+            let mut sums = [Summary::default(), Summary::default()];
+            for (sum, enabled) in sums.iter_mut().zip([false, true]) {
+                let owners = Owners::build(&ranges, enabled);
+                sum.take_prepared(&prepared, Some((&[(10, 20)], &owners)));
+            }
+            assert_eq!(sums[0].writes, sums[1].writes);
+            assert_eq!(sums[0].title_writes, sums[1].title_writes);
+            assert_eq!(sums[1].writes.is_empty(), owner == 2);
+        }
+    }
+
+    #[test]
     fn only_heavy_batches_are_split_at_title_list_boundaries() {
         let mut lists = [63, 64, 128].map(|weight| Summary { weight, ..Summary::default() });
         assert_eq!(cut_bounds(&lists, 3), [0, 3]);
@@ -1268,12 +1422,12 @@ mod tests {
     #[test]
     fn prep_at_close_env_parsing() {
         for on in ["1", " ON ", "True", "yes"] {
-            assert!(parse_prep_at_close(Some(on)), "{on}");
+            assert!(parse_switch(Some(on)), "{on}");
         }
         for off in ["", "0", "off", "false", "2"] {
-            assert!(!parse_prep_at_close(Some(off)), "{off}");
+            assert!(!parse_switch(Some(off)), "{off}");
         }
-        assert!(!parse_prep_at_close(None));
+        assert!(!parse_switch(None));
     }
 
     #[test]
@@ -1311,7 +1465,8 @@ mod tests {
         prepared.refreshes.push((1, 12, 20));
         prepared.touch = prepared.summary.deferred_touch();
 
-        let line = (&[(15, 25)][..], &[(2, 15, 25)][..]);
+        let owners = Owners::new(&[(2, 15, 25)]);
+        let line = (&[(15, 25)][..], &owners);
         let mut merged = Summary::default();
         merged.take_prepared(&prepared, Some(line));
         assert_eq!(merged.title_writes, [(12, 20)]);
