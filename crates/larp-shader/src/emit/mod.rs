@@ -1654,6 +1654,8 @@ thread_local! {
     static INLINE_SHIFTS_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static PS_ABORT_NO_KILL_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static SMART_LOOP_BOUNDS_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static ALIGNED_RAW_LOADS_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static WAVE64_FAST_FORMS_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether `VODKA_NATIVE_BOUNDS=1` is enabled (default off): on native Windows
@@ -1763,6 +1765,60 @@ pub(crate) fn with_inline_shifts<R>(on: bool, f: impl FnOnce() -> R) -> R {
     impl Drop for Guard {
         fn drop(&mut self) {
             INLINE_SHIFTS_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _guard = Guard(prev);
+    f()
+}
+
+/// Whether `VODKA_ALIGNED_RAW_LOADS=1` is enabled (default off): upgrade
+/// `rawBufferLoad`/`rawBufferStore` alignment from `4` to provably safe `8` or
+/// `16` bytes when the byte offset is provably 8- or 16-byte aligned. Included
+/// in [`crate::SWITCHES`].
+#[inline]
+pub fn aligned_raw_loads() -> bool {
+    #[cfg(test)]
+    if let Some(v) = ALIGNED_RAW_LOADS_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VODKA_ALIGNED_RAW_LOADS").is_some_and(|v| v == "1"))
+}
+
+/// Whether `VODKA_WAVE64_FAST_FORMS=1` is enabled (default off): enable
+/// TGSM-only `dedup_barriers` across non-LDS reads and elide the 1-dword LDS +
+/// prologue `BAR.SYNC` `wave_base` on native Windows NVIDIA. Included in
+/// [`crate::SWITCHES`].
+#[inline]
+pub fn wave64_fast_forms() -> bool {
+    #[cfg(test)]
+    if let Some(v) = WAVE64_FAST_FORMS_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VODKA_WAVE64_FAST_FORMS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+pub(crate) fn with_aligned_raw_loads<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = ALIGNED_RAW_LOADS_OVERRIDE.with(|c| c.replace(Some(on)));
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ALIGNED_RAW_LOADS_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _guard = Guard(prev);
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn with_wave64_fast_forms<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = WAVE64_FAST_FORMS_OVERRIDE.with(|c| c.replace(Some(on)));
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            WAVE64_FAST_FORMS_OVERRIDE.with(|c| c.set(self.0));
         }
     }
     let _guard = Guard(prev);

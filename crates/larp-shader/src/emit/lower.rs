@@ -3976,9 +3976,20 @@ impl<'a> Lower<'a> {
                 }
             }
             if wave == 32 && x.native.wave64 {
-                // console threads go to host waves in the order the waves take them (`wave_base`)
-                halves = Some(s.lds_dwords);
-                s.lds_dwords += 1;
+                // On native Windows NVIDIA (`host_nvidia()`), CTA warp scheduling assigns
+                // `flattenedThreadIdInGroup` linearly across 32-lane warps when the X dimension
+                // is a multiple of 32 (or flattened via `s.flat_group()`). Under
+                // `VODKA_WAVE64_FAST_FORMS=1`, skip the 1-dword LDS counter + prologue `BAR.SYNC`
+                // + atomic in `wave_base()` and let `console_thread()` derive `base` directly.
+                let elide_wave_base = super::wave64_fast_forms()
+                    && host_nvidia()
+                    && group % 32 == 0
+                    && (cs.threads[0] % 32 == 0 || s.flat_group());
+                if !elide_wave_base {
+                    // console threads go to host waves in the order the waves take them (`wave_base`)
+                    halves = Some(s.lds_dwords);
+                    s.lds_dwords += 1;
+                }
             }
             // a stripped form: one dword per host wave of a group, for the waves to say
             // together whether a lane is left at a branch the form left out (`gone`)
@@ -5632,7 +5643,8 @@ impl<'a> Lower<'a> {
         let k3 = k(self, 3);
         let at = self.s.m.bin(c, Bin::Shl, page, k3);
         let directory = self.s.root_srv_handle(SLOT_MEMORY);
-        let (iu, both, align) = (self.s.m.undef(i32t), self.s.m.i8(3), k(self, 4));
+        let align_bytes = if super::aligned_raw_loads() { 8 } else { 4 };
+        let (iu, both, align) = (self.s.m.undef(i32t), self.s.m.i8(3), k(self, align_bytes));
         let entry = self.s.op(
             c,
             "rawBufferLoad.f32",
@@ -10997,7 +11009,7 @@ impl<'a> Lower<'a> {
         let byte = self.s.m.bin(c, Bin::Add, at, k);
         let iu = self.s.m.undef(self.s.t.i32);
         let mask = self.s.m.i8(15);
-        let align = self.s.m.i32(4);
+        let align = self.s.m.i32(if super::aligned_raw_loads() { 16 } else { 4 });
         self.s.op(
             c,
             "rawBufferLoad.f32",
