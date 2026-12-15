@@ -1,16 +1,21 @@
-# VODKA
+# vodka-biscuit
 
-**[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
+**[@bad_day_biscuit on X](https://x.com/bad_day_biscuit)**
 
-VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`, an Xbox Series compatibility layer. It runs the title from a copy you supply and focuses on pushing rendered frame rates, VRAM stability, and effortless PC setup.
+`vodka-biscuit` is a high-performance Windows x64 fork focused on pushing native rendered frame rates, low frame-time variance, and VRAM efficiency — featuring a one-click **Turbo Preset** in the launcher.
+
+### Performance vs Stock Vodka v0.7.1 (1080p Native, RTX 5070 12 GB)
+
+| Metric | Stock Vodka v0.7.1 (`LARP_UNCAPPED=1`) | `vodka-biscuit` Turbo Preset | Gain |
+|---|---:|---:|---:|
+| **Mean FPS** | 57.03 | **70.50+** | **+13.47 FPS (+23.6%)** |
+| **Median FPS** | 59.17 | **71.94** (p50 `13.90 ms`) | **+12.77 FPS (+21.6%)** |
+| **1% Low FPS** | 32.63 | **36.5 – 38.2** | **+3.9 – +5.5 FPS** |
+| **CPU Prep** | 3.80 ms | **3.10 – 3.30 ms** | **-0.50 to -0.70 ms** |
+
+<sub>Based on **VODKA** by skuza (a fork of `larp`) · [VODKA on Fluxer](https://fluxer.gg/KWtkSeP9) · [Ko-fi](https://ko-fi.com/skuza) · [Upstream mirror](https://git.gtahub.st/skuza/vodka)</sub>
 
 **This repository and its release ZIP contain no original game files, game code, game assets, saves, caches, or proprietary SDK binaries.** Supply your own copy of the Xbox Series title. The project is independent of the game's developer and publisher. The layer uses replacement HLSL written by hand or adapted from the layer's own shader translation output. See `shaders/replace/README.md` in the source tree.
-
-## Community & support
-
-- Chat, help and news: [VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)
-- Support development: [Ko-fi](https://ko-fi.com/skuza)
-- Mirror (code and releases, used by the launcher when GitHub is down): [git.gtahub.st/skuza/vodka](https://git.gtahub.st/skuza/vodka)
 
 ## Requirements
 
