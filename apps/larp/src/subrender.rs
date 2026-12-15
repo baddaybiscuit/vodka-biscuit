@@ -80,11 +80,13 @@ fn can_keep_async_compute(threads: usize, has_relocation_table: bool) -> bool {
     contexts_needed(threads, true) <= BUILT_CONTEXT_SLOTS || has_relocation_table
 }
 
-fn env_flag(name: &str) -> bool {
-    std::env::var(name)
-        .ok()
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+fn parse_env_flag(val: Option<&str>) -> bool {
+    val.map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
         .unwrap_or(false)
+}
+
+fn env_flag(name: &str) -> bool {
+    parse_env_flag(std::env::var(name).ok().as_deref())
 }
 
 /// Default-off `VODKA_ASYNC_8W=1`: request keeping title async compute enabled
@@ -92,6 +94,198 @@ fn env_flag(name: &str) -> bool {
 /// safely relocated.
 fn async_8w_enabled() -> bool {
     env_flag("VODKA_ASYNC_8W")
+}
+
+/// Recording thread count supported by `VODKA_ASYNC_6W=1`: 6 graphics workers
+/// with 5 async-compute contexts (`1 render + 6 graphics + 5 async = 12`).
+const ASYNC_6W_THREADS: usize = BUILT + 1;
+
+/// Number of workers that receive an async-compute context under `VODKA_ASYNC_6W=1`.
+const ASYNC_6W_ASYNC_WORKERS: usize = BUILT;
+
+/// Context-track slots needed under `VODKA_ASYNC_6W=1` (1 render + `threads`
+/// graphics + up to 5 async contexts).
+fn contexts_needed_async_6w(threads: usize) -> usize {
+    1 + threads + threads.min(ASYNC_6W_ASYNC_WORKERS)
+}
+
+/// Whether `VODKA_ASYNC_6W=1` fits in the built-in 12 context-track slots
+/// without relocating any title table.
+fn can_keep_async_compute_6w(threads: usize) -> bool {
+    threads == ASYNC_6W_THREADS && contexts_needed_async_6w(threads) <= BUILT_CONTEXT_SLOTS
+}
+
+/// Default-off `VODKA_ASYNC_6W=1`: keep all 6 recording workers AND title async
+/// compute enabled by giving worker 6 (index 5) no async context, fitting in
+/// `1 + 6 + 5 = 12` built-in context slots with zero table relocation.
+fn async_6w_enabled() -> bool {
+    env_flag("VODKA_ASYNC_6W")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AsyncComputeMode {
+    /// Disable title async compute (`g_rdev_async_compute_enabled_q = 0`).
+    Off,
+    /// Keep async compute on for all workers (`VODKA_ASYNC_8W=1` with table relocation).
+    Full,
+    /// Keep async compute on for workers 0..5, none for worker 6 (`VODKA_ASYNC_6W=1`).
+    SixWorkerFiveAsync,
+}
+
+static ASYNC_6W_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ASYNC_6W_TLS_INDEX: AtomicU32 = AtomicU32::new(u32::MAX);
+static TITLE_INDEX_AT: AtomicUsize = AtomicUsize::new(0);
+static TITLE_ADDED_FIRST: AtomicU8 = AtomicU8::new(0);
+
+/// Returns true if the current thread is worker 6 (index 5, no async context)
+/// under `VODKA_ASYNC_6W=1`.
+fn current_worker_is_no_async() -> bool {
+    if !ASYNC_6W_ACTIVE.load(Ordering::Relaxed) {
+        return false;
+    }
+    let tls_idx = ASYNC_6W_TLS_INDEX.load(Ordering::Relaxed);
+    let index_at = TITLE_INDEX_AT.load(Ordering::Relaxed);
+    let added_first = TITLE_ADDED_FIRST.load(Ordering::Relaxed);
+    if tls_idx == u32::MAX || index_at == 0 || added_first == 0 {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let tls_array: *const *const u8;
+        std::arch::asm!("mov {}, gs:[0x58]", out(reg) tls_array, options(nostack, readonly, preserves_flags));
+        if tls_array.is_null() {
+            return false;
+        }
+        let tls_block = *tls_array.add(tls_idx as usize);
+        if tls_block.is_null() {
+            return false;
+        }
+        let idx_byte = *tls_block.add(index_at);
+        idx_byte >= added_first
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Returns true when a render phase is on the graphics-only allowlist that
+/// worker 6 (no async context) is eligible to execute under `VODKA_ASYNC_6W=1`.
+///
+/// Covers the heavy shadow, G-buffer, lighting, and post-FX phases; excludes
+/// RT BVH (`0x0093_cd10`, `pid=78`) and any unproven phase.
+fn is_graphics_only_phase(fn_rva: usize, _pid: u32) -> bool {
+    matches!(
+        fn_rva,
+        0x015b_4aa0 // pid=1  lighting
+            | 0x0125_8ad0 // pid=11 scene/water/SSR
+            | 0x0111_c540 // pid=23/24/25 G-buffer / shadows
+            | 0x0065_7280 // pid=21 paraboloid shadows
+            | 0x004a_db60 // pid=15 postfx
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Worker6Pick {
+    /// An eligible graphics-only phase is at offset `j` from the ring head.
+    EligibleAt(usize),
+    /// Only non-graphics-only phases are queued in the current wave segment;
+    /// worker 6 must yield them to workers 0..5.
+    YieldToAsyncWorkers,
+}
+
+/// Selects the first graphics-only phase in the current wave segment for
+/// worker 6, or instructs worker 6 to yield to async-capable workers.
+fn pick_for_worker6(segment: &[(usize, u32)]) -> Worker6Pick {
+    for (j, &(fn_rva, pid)) in segment.iter().enumerate() {
+        if is_graphics_only_phase(fn_rva, pid) {
+            return Worker6Pick::EligibleAt(j);
+        }
+    }
+    Worker6Pick::YieldToAsyncWorkers
+}
+
+/// Wake-up-safe coordination gate for worker 6 when only async-needing phases
+/// are queued. Uses a monotonic generation counter under a `Mutex` + `Condvar`
+/// so a notification between releasing the queue lock and sleeping is never lost.
+struct Worker6Gate {
+    epoch: Mutex<u64>,
+    cv: Condvar,
+    yields: AtomicU64,
+}
+
+impl Worker6Gate {
+    fn new() -> Self {
+        Self {
+            epoch: Mutex::new(0),
+            cv: Condvar::new(),
+            yields: AtomicU64::new(0),
+        }
+    }
+
+    fn park_gen(&self) -> u64 {
+        *self.epoch.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn notify_work_changed(&self) {
+        let mut g = self.epoch.lock().unwrap_or_else(|e| e.into_inner());
+        *g = g.wrapping_add(1);
+        self.cv.notify_all();
+    }
+
+    /// Waits until `park_gen` advances past `seen_gen` or `timeout` elapses.
+    /// Returns `true` if woken by a generation change (no lost wake-up).
+    fn wait_for_change(&self, seen_gen: u64, timeout: std::time::Duration) -> bool {
+        let g = self.epoch.lock().unwrap_or_else(|e| e.into_inner());
+        if *g != seen_gen {
+            return true;
+        }
+        let (guard, _) = self
+            .cv
+            .wait_timeout_while(g, timeout, |cur| *cur == seen_gen)
+            .unwrap_or_else(|e| e.into_inner());
+        *guard != seen_gen
+    }
+
+    /// Executes the wake-up-safe credit hand-back sequence:
+    /// 1. Snapshot `park_gen` before releasing the queue lock.
+    /// 2. Release queue lock and return the semaphore credit so an async worker wakes.
+    /// 3. Park on the condvar until `park_gen` advances (or timeout).
+    /// 4. Re-acquire a semaphore credit and queue lock.
+    #[cfg(test)]
+    fn yield_credit_and_wait<FUnlock, FRel, FWait, FLock>(
+        &self,
+        timeout: std::time::Duration,
+        unlock_queue: FUnlock,
+        release_credit: FRel,
+        wait_credit: FWait,
+        lock_queue: FLock,
+    ) -> bool
+    where
+        FUnlock: FnOnce(),
+        FRel: FnOnce(),
+        FWait: FnOnce(),
+        FLock: FnOnce(),
+    {
+        let seen = self.park_gen();
+        self.yields.fetch_add(1, Ordering::Relaxed);
+        unlock_queue();
+        release_credit();
+        let woke = self.wait_for_change(seen, timeout);
+        wait_credit();
+        lock_queue();
+        woke
+    }
+
+    fn record_yield(&self) {
+        self.yields.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+static WORKER6_GATE: OnceLock<Worker6Gate> = OnceLock::new();
+
+fn worker6_gate() -> &'static Worker6Gate {
+    WORKER6_GATE.get_or_init(Worker6Gate::new)
 }
 
 /// Default-off `VODKA_SUBRENDER_SMART_THREADS=1`: choose recording thread count
@@ -347,6 +541,106 @@ mod tests {
         assert!(!can_keep_async_compute(6, false));
         assert!(!can_keep_async_compute(8, false));
         assert!(can_keep_async_compute(8, true));
+    }
+
+    #[test]
+    fn async_6w_env_parsing_and_twelve_slot_budget() {
+        assert!(!parse_env_flag(None));
+        assert!(!parse_env_flag(Some("")));
+        assert!(!parse_env_flag(Some("0")));
+        assert!(!parse_env_flag(Some("false")));
+        assert!(parse_env_flag(Some("1")));
+        assert!(parse_env_flag(Some("true")));
+        assert!(parse_env_flag(Some("YES")));
+        assert!(parse_env_flag(Some(" on ")));
+
+        // 1 render + 6 graphics + 5 async = 12 built-in context slots.
+        assert_eq!(contexts_needed_async_6w(5), 11);
+        assert_eq!(contexts_needed_async_6w(6), BUILT_CONTEXT_SLOTS);
+        assert_eq!(contexts_needed_async_6w(6), 12);
+        assert_eq!(contexts_needed_async_6w(7), 13);
+        assert_eq!(contexts_needed_async_6w(8), 14);
+
+        assert!(!can_keep_async_compute_6w(5));
+        assert!(can_keep_async_compute_6w(6));
+        assert!(!can_keep_async_compute_6w(7));
+        assert!(!can_keep_async_compute_6w(8));
+    }
+
+    #[test]
+    fn worker_async_flag_stub_encodes_exact_flag_address_and_preserves_rax() {
+        let base = 0x1_4000_0000usize;
+        let site = larp_game::subrender::Site {
+            rva: 0x43C_390A,
+            old: &[0x8A, 0x0D, 0x49, 0x00, 0x58, 0x06],
+        };
+        let stub = worker_async_flag_stub(base, &site);
+        assert_eq!(stub.len(), 22);
+        assert_eq!(stub[0], 0x50); // push rax
+        assert_eq!(&stub[1..3], &[0x30, 0xC9]); // xor cl, cl
+        assert_eq!(&stub[3..6], &[0x83, 0xFF, 0x05]); // cmp edi, 5
+        assert_eq!(&stub[6..8], &[0x73, 0x0C]); // jae +12
+        assert_eq!(&stub[8..10], &[0x48, 0xB8]); // movabs rax, flag_addr
+        let encoded_addr = u64::from_le_bytes(stub[10..18].try_into().unwrap());
+        assert_eq!(encoded_addr, (base + 0x0A94_3959) as u64);
+        assert_eq!(&stub[18..20], &[0x8A, 0x08]); // mov cl, [rax]
+        assert_eq!(stub[20], 0x58); // pop rax
+        assert_eq!(stub[21], 0xC3); // ret
+    }
+
+    #[test]
+    fn worker6_phase_eligibility_and_wakeup_safety() {
+        // Graphics-only phases are eligible; RT BVH (0x0093_cd10) and unknown phases are not.
+        assert!(is_graphics_only_phase(0x015b_4aa0, 1));
+        assert!(is_graphics_only_phase(0x0125_8ad0, 11));
+        assert!(is_graphics_only_phase(0x0111_c540, 25));
+        assert!(is_graphics_only_phase(0x0065_7280, 21));
+        assert!(is_graphics_only_phase(0x004a_db60, 15));
+        assert!(!is_graphics_only_phase(0x0093_cd10, 78));
+        assert!(!is_graphics_only_phase(0x00f0_8d20, 76));
+
+        // Picks head when graphics-only, skips unsafe head to find later eligible phase,
+        // and yields when only unsafe phases are queued.
+        assert_eq!(pick_for_worker6(&[(0x015b_4aa0, 1), (0x0093_cd10, 78)]), Worker6Pick::EligibleAt(0));
+        assert_eq!(pick_for_worker6(&[(0x0093_cd10, 78), (0x0111_c540, 25)]), Worker6Pick::EligibleAt(1));
+        assert_eq!(
+            pick_for_worker6(&[(0x0093_cd10, 78), (0x00f0_8d20, 76)]),
+            Worker6Pick::YieldToAsyncWorkers
+        );
+        assert_eq!(pick_for_worker6(&[]), Worker6Pick::YieldToAsyncWorkers);
+
+        // Wake-up safety: notification arriving between unlock and wait_for_change
+        // must NOT be lost (immediate return without waiting for timeout).
+        let gate = Worker6Gate::new();
+        let credits = std::sync::Arc::new(AtomicI32::new(0));
+        let credits_rel = std::sync::Arc::clone(&credits);
+        let credits_wait = std::sync::Arc::clone(&credits);
+        let woke = gate.yield_credit_and_wait(
+            std::time::Duration::from_secs(2),
+            || {},
+            || {
+                credits_rel.fetch_add(1, Ordering::SeqCst);
+                // Simulate an async worker claiming the credit and notifying before worker 6 sleeps.
+                gate.notify_work_changed();
+            },
+            || {
+                credits_wait.fetch_sub(1, Ordering::SeqCst);
+            },
+            || {},
+        );
+        assert!(woke, "pre-sleep notification must not be lost");
+        assert_eq!(credits.load(Ordering::SeqCst), 0);
+
+        // Wake-up safety: concurrent async worker waking parked worker 6.
+        let gate2 = std::sync::Arc::new(Worker6Gate::new());
+        let g2_bg = std::sync::Arc::clone(&gate2);
+        let seen = gate2.park_gen();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            g2_bg.notify_work_changed();
+        });
+        assert!(gate2.wait_for_change(seen, std::time::Duration::from_secs(2)));
+        t.join().unwrap();
     }
 
     #[test]
@@ -2347,6 +2641,10 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
         return res;
     }
 
+    if ASYNC_6W_ACTIVE.load(Ordering::Relaxed) && !current_worker_is_no_async() {
+        worker6_gate().notify_work_changed();
+    }
+
     // SAFETY: we exclusively hold `queue_mutex` right before `0x43c42b1` pops `ring[(read_idx + 1) % 128]`.
     unsafe {
         let count = ((base + 0x9C3_BE50) as *const u32).read_volatile() as usize;
@@ -2360,6 +2658,36 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
         let head_ptr = ring.add(slot0).read();
         if head_ptr == 0 {
             return res;
+        }
+
+        if current_worker_is_no_async() {
+            let mut seg = Vec::with_capacity(count.min(32));
+            for j in 0..count {
+                let ptr = ring.add((read_idx + 1 + j) & 127).read();
+                if ptr == 0 {
+                    break;
+                }
+                let phase = (ptr as *const usize).read();
+                let fn_ptr = ((phase + 0x08) as *const usize).read();
+                let pid = ((phase + 0x1C) as *const u32).read();
+                seg.push((fn_ptr.wrapping_sub(base), pid));
+            }
+            match pick_for_worker6(&seg) {
+                Worker6Pick::EligibleAt(0) => return res,
+                Worker6Pick::EligibleAt(j) => {
+                    let chosen = ring.add((read_idx + 1 + j) & 127).read();
+                    for k in (1..=j).rev() {
+                        let prev = ring.add((read_idx + k) & 127).read();
+                        ring.add((read_idx + 1 + k) & 127).write(prev);
+                    }
+                    ring.add(slot0).write(chosen);
+                    return res;
+                }
+                Worker6Pick::YieldToAsyncWorkers => {
+                    worker6_gate().record_yield();
+                    return res;
+                }
+            }
         }
 
         let pop_idx = LPT_WAVE_POPS.fetch_add(1, Ordering::Relaxed);
@@ -4387,6 +4715,28 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
+/// Replaces `0x43C390A: mov cl, [g_rdev_async_compute_enabled_q]` under
+/// `VODKA_ASYNC_6W=1`. Sets `cl` to the global async-compute flag when
+/// `edi < 5` (workers 0..5), or `0` for worker 6 (`edi >= 5`) so worker 6
+/// gets NULL at `[worker+0x30]` and uses no async context slot.
+/// Preserves `rax` and all other registers.
+fn worker_async_flag_stub(base: usize, site: &larp_game::subrender::Site) -> Vec<u8> {
+    let disp = i32::from_le_bytes(site.old[2..6].try_into().expect("6-byte mov cl, [rip+disp32]"));
+    let flag_rva = (site.rva + site.old.len()).wrapping_add_signed(disp as isize);
+    let flag_addr = (base + flag_rva) as u64;
+    let mut stub = Vec::with_capacity(22);
+    stub.push(0x50); // push rax
+    stub.extend([0x30, 0xC9]); // xor cl, cl
+    stub.extend([0x83, 0xFF, BUILT as u8]); // cmp edi, 5
+    stub.extend([0x73, 0x0C]); // jae +12 (skip movabs + mov cl, [rax])
+    stub.extend([0x48, 0xB8]); // movabs rax, flag_addr
+    stub.extend(flag_addr.to_le_bytes());
+    stub.extend([0x8A, 0x08]); // mov cl, byte ptr [rax]
+    stub.push(0x58); // pop rax
+    stub.push(0xC3); // ret
+    stub
+}
+
 /// Default recording-thread count when `LARP_SUBRENDER_WORKERS` is unset.
 ///
 /// Scales with half the effective title/frame logical processors (`6` on 6C/12T
@@ -4492,25 +4842,46 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         }
     }
 
-    let keep_async_compute = if async_8w_enabled() {
+    let async_mode = if async_6w_enabled() {
+        if can_keep_async_compute_6w(threads) {
+            AsyncComputeMode::SixWorkerFiveAsync
+        } else {
+            let needed = contexts_needed_async_6w(threads);
+            tracing::warn!(
+                "recording threads: VODKA_ASYNC_6W=1 requested for {threads} workers (requires exactly {ASYNC_6W_THREADS} workers, \
+                 budget {needed}/{BUILT_CONTEXT_SLOTS}); keeping async compute off for safety"
+            );
+            AsyncComputeMode::Off
+        }
+    } else if async_8w_enabled() {
         if can_keep_async_compute(threads, s.context_track_table.is_some()) {
-            true
+            AsyncComputeMode::Full
         } else {
             let needed = contexts_needed(threads, true);
             tracing::warn!(
                 "recording threads: VODKA_ASYNC_8W=1 requested for {threads} workers (needs {needed} context-track slots > {BUILT_CONTEXT_SLOTS}), \
                  but context_track_table RVAs are not populated for this build; keeping async compute off for safety"
             );
-            false
+            AsyncComputeMode::Off
         }
     } else {
-        false
+        AsyncComputeMode::Off
     };
 
-    match place(s, base, tls, threads, keep_async_compute) {
+    match place(s, base, tls, threads, async_mode) {
         Ok(replayed) => {
+            ASYNC_6W_ACTIVE.store(async_mode == AsyncComputeMode::SixWorkerFiveAsync, Ordering::Release);
+            if async_mode == AsyncComputeMode::SixWorkerFiveAsync {
+                ASYNC_6W_TLS_INDEX.store(tls, Ordering::Relaxed);
+                TITLE_INDEX_AT.store(s.index_at, Ordering::Relaxed);
+                TITLE_ADDED_FIRST.store(s.added[0], Ordering::Relaxed);
+            }
             install_lpt_scheduler(blake3_hex, s, base, threads);
-            let async_state = if keep_async_compute { "on (VODKA_ASYNC_8W=1)" } else { "off" };
+            let async_state = match async_mode {
+                AsyncComputeMode::Off => "off",
+                AsyncComputeMode::Full => "on (VODKA_ASYNC_8W=1)",
+                AsyncComputeMode::SixWorkerFiveAsync => "on (VODKA_ASYNC_6W=1: 6 graphics + 5 async = 12 slots)",
+            };
             tracing::info!(
                 "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute {async_state}"
             );
@@ -4521,7 +4892,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
 
 /// Steps 3 to 5, the count last: with any of them missing the title keeps
 /// its five threads.
-fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize, keep_async_compute: bool) -> Result<usize, String> {
+fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize, async_mode: AsyncComputeMode) -> Result<usize, String> {
     // SAFETY (every call below): the table is for this exact image (its
     // hash), mapped at `base`; each patch compares the bytes it replaces,
     // each detour decodes the function it is placed in, and no title code
@@ -4623,8 +4994,21 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize, keep_asyn
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    if !keep_async_compute {
-        patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    match async_mode {
+        AsyncComputeMode::Off => {
+            patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+        }
+        AsyncComputeMode::SixWorkerFiveAsync => {
+            unsafe {
+                larp_loader::call_stub(
+                    base + s.worker_async_flag.rva,
+                    s.worker_async_flag.old,
+                    &worker_async_flag_stub(base, &s.worker_async_flag),
+                )
+            }
+            .map_err(|e| format!("worker 6 async flag at title+{:#x} not patched: {e}", s.worker_async_flag.rva))?;
+        }
+        AsyncComputeMode::Full => {}
     }
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())

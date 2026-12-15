@@ -225,17 +225,26 @@ pub struct Subrender {
     pub added: &'static [u8],
     /// Optional relocation metadata for the title's 12-slot context-track
     /// table so `VODKA_ASYNC_8W=1` can keep `g_rdev_async_compute_enabled_q=1`
-    /// with 6..=8 recording threads (`1 + 2 * threads` contexts).
+    /// with >6 recording threads (`1 + 2 * threads` contexts).
     ///
-    /// Missing RVAs required from Ghidra before this can be populated:
-    /// 1. The 12-slot context-track table base RVA, element stride, and RIP-relative
-    ///    reference count (`Table` entry for `move_data`).
-    /// 2. All consumers of the byte-wide queue-slot mask at `title+0x75DDB7C`
-    ///    (initialized at `context_slots` `title+0x247_0CE4`) to verify whether
-    ///    async-compute contexts also allocate a bit from that mask (requiring
-    ///    u8 -> u32 widening) or only from the 12-slot context-track table.
-    /// 3. The `ctx+0x12300` slot-allocator bounds check (`cmp ..., 12`).
+    /// Title image analysis shows three separate limits:
+    /// 1. Context slot (`ctx+0x12190`): mask `word [0x75E7EB8]` (12 bits,
+    ///    `0xFFF` at `0x247116E`), indexing static arrays and inline arrays
+    ///    inside heap objects (so `move_data` alone cannot widen it to 8W).
+    /// 2. Graphics queue slot (`ctx+0x12300`): mask `byte [0x75DDB7C]` (5 built,
+    ///    8 possible, initialized at `context_slots` `0x2470CE4`); async
+    ///    contexts take no bit from this mask.
+    /// 3. Async queue slot (`cctx+0x12300`): mask `byte [0x75E7C15]` (6 bits,
+    ///    `0x3F` at `0x2471140`, numbered 5-10).
+    ///
+    /// `VODKA_ASYNC_6W=1` fits 6 recording workers with async compute in the
+    /// built-in 12 slots (`1 + 6 + 5 = 12`) by giving worker 6 (index 5) no
+    /// async context via `worker_async_flag`, without relocating any table.
     pub context_track_table: Option<Table>,
+    /// `mov cl, [g_rdev_async_compute_enabled_q]` in the worker-creation loop:
+    /// replaced with a stub under `VODKA_ASYNC_6W=1` so worker index 5 gets
+    /// `cl = 0` (no async context) while workers 0..5 keep the global flag.
+    pub worker_async_flag: Site,
 }
 
 use crate::mips::CallSite;
@@ -258,6 +267,7 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
         Site { rva: 0x4DE_B657, old: &[0x48, 0x83, 0xF8, 0x04] },
     ],
     async_compute: Site { rva: 0x19F_4F78, old: &[0xC6, 0x05, 0xDA, 0xE9, 0xF4, 0x08, 0x01] },
+    worker_async_flag: Site { rva: 0x43C_390A, old: &[0x8A, 0x0D, 0x49, 0x00, 0x58, 0x06] },
     context_slots: Site { rva: 0x247_0CE4, old: &[0xC6, 0x05, 0x91, 0xCE, 0x16, 0x05, 0x1F] },
     track_slots: [
         Site { rva: 0x4DB_D74D, old: &[0x4D, 0x8B, 0x64, 0xFD, 0x00] },
