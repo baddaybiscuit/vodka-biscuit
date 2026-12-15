@@ -419,6 +419,7 @@ const TURBO_PRESET_ENV: &[(&str, &str)] = &[
     ("VODKA_SHADOW_PS_STRIP", "1"),
     ("VODKA_L_LOAD_DISTANCE", "1"),
     ("VODKA_L_HANDLE_DISTANCE", "1"),
+    ("VODKA_VGPR_LICM_CAP", "1"),
 ];
 
 fn apply_turbo_preset(child: &mut Command, has_user_env: impl Fn(&str) -> bool) {
