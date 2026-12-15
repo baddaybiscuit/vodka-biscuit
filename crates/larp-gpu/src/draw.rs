@@ -1249,7 +1249,41 @@ struct TableSnapshot {
     halves: Vec<[u64; 4]>,
 }
 
+const ENTRY_SHAPE: u32 = crate::tablefill::INDEX | 3 << crate::tablefill::CLASS_SHIFT;
+
 impl TableSnapshot {
+    // Called only for transient fills with matching provenance. Preserve the
+    // striped read of each slot, then compare contiguous local snapshots.
+    fn dense_changes(&mut self, built: &Built, count: u32, in_heap: u32, read: impl Fn(u32) -> [u64; 4]) -> Option<u64> {
+        let n = count as usize;
+        if !(2..=64).contains(&n) || count > in_heap || built.entries.len() != n
+            || built.before.len() != n || built.records.len() != n
+        {
+            return None;
+        }
+        self.entries.clear();
+        self.entries.reserve(n);
+        let mut changed = 0;
+        for base in (0..n).step_by(4) {
+            let end = (base + 4).min(n);
+            for i in base..end {
+                let e = built.entries[i];
+                if e & crate::tablefill::INDEX != i as u32 || (e ^ built.before[i]) & ENTRY_SHAPE != 0 {
+                    return None;
+                }
+                let record = read(i as u32);
+                crate::descriptor::record_from_words(record)?;
+                self.entries.push(record);
+            }
+            if self.entries[base..end] != built.records[base..end] {
+                for i in base..end {
+                    changed |= u64::from(self.entries[i] != built.records[i]) << i;
+                }
+            }
+        }
+        Some(changed)
+    }
+
     fn capture(
         &mut self,
         built: &Built,
@@ -9497,7 +9531,6 @@ impl State {
         // No driver calls, staging, residency waits or scratch uploads under
         // the rewrite lock. Live still protects the staged slots we resolve.
         drop(guard);
-        let captured = persistent.then_some(snapshot.entries.as_slice());
         if !stands {
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new
@@ -9516,12 +9549,15 @@ impl State {
                 && built.list == list.id()
                 && built.live == self.live.serial()
                 && built.heap == heap_key
-                && built.counts.moved == now.moved;
-            const SHAPE: u32 = tablefill::INDEX | 3 << tablefill::CLASS_SHIFT;
-            let from_before = from_before
-                && count == built.count
-                && built.entries.len() == built.before.len()
-                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
+                && built.carry_counts_match(count, now.moved);
+            let changes = if from_before && !cfg!(feature = "diagnostics") && tablefill::batch_compare() {
+                snapshot.dense_changes(built, count, in_heap, read)
+            } else {
+                None
+            };
+            let captured = (persistent || changes.is_some()).then_some(snapshot.entries.as_slice());
+            let from_before = from_before && (changes.is_some()
+                || built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & ENTRY_SHAPE == 0));
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -9541,7 +9577,18 @@ impl State {
             let (mut carried, mut next_bytes) = (0u64, 0);
             let mut lasts_mask = 0u8;
             built.found.clear();
-            for i in 0..built.entries.len() {
+            let mut cursor = 0;
+            while cursor < built.entries.len() {
+                if let Some(mask) = changes {
+                    let start = cursor;
+                    cursor = built.carry_dense_run(cursor, mask, dirty_mask, &mut lasts_mask);
+                    carried += (cursor - start) as u64;
+                    if cursor == built.entries.len() {
+                        break;
+                    }
+                }
+                let i = cursor;
+                cursor += 1;
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let title = title(k);
@@ -9549,7 +9596,11 @@ impl State {
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
-                let before = (from_before && built.records[i] == record && record != [0; 4]).then(|| built.before[i]);
+                let same = match changes {
+                    Some(mask) => mask & (1 << i) == 0,
+                    None => from_before && built.records[i] == record && record != [0; 4],
+                };
+                let before = same.then(|| built.before[i]);
                 let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&k);
                 next_bytes += usize::from(was_bytes);
                 // Carried: a staged view's slot or the null slot, bytes'
@@ -9629,6 +9680,7 @@ impl State {
             // as a standing list's; not that of the entries found anew,
             // whose work this build did.)
         }
+        let captured = persistent.then_some(snapshot.entries.as_slice());
         if built.counts.moved != now.moved {
             // Taken again by the function that built it: a word that changed
             // (a staged view's slot moved) is written with the rest anew, as
@@ -11555,6 +11607,21 @@ impl Built {
         self.owing.clear();
         self.owing.resize(self.words.len().div_ceil(64), 0);
         self.owed = 0;
+    }
+
+    fn carry_counts_match(&self, count: u32, moved: u64) -> bool {
+        self.counts.moved == moved && self.count == count && self.entries.len() == self.before.len()
+    }
+
+    // Leave byte-view tracking, owned views and constant refresh to the scalar walk.
+    #[inline]
+    fn carry_dense_run(&mut self, mut i: usize, changes: u64, dirty: u8, lasts: &mut u8) -> usize {
+        let end = self.before.len().min(i + (changes >> i).trailing_zeros() as usize);
+        while i < end && Own::of(self.before[i]) == Own::None {
+            self.carry_entry(i, i as u32, self.before[i], dirty, lasts);
+            i += 1;
+        }
+        i
     }
 
     #[inline]
@@ -13595,6 +13662,62 @@ mod lasts_tests {
         }
         assert_eq!(pool.len(), 0);
         assert_eq!(pool.bytes(), 0);
+    }
+
+    #[test]
+    fn dense_compare_matches_scalar_pending_words_and_ownership() {
+        use super::{Entry, Own, walked};
+        let record = [u32::from_le_bytes(*b"vVIE") as u64, 1, 2, 3];
+        let mut current = [record; 9];
+        current[3][3] ^= 1;
+        current[8][1] ^= 1;
+        let build = |batch: bool| {
+            let mut b = Built {
+                count: 9, entries: (0..9).collect(), records: vec![record; 9],
+                at: (1..=9).collect(), words: (10..19).collect(), ..Default::default()
+            };
+            for i in 0..9 {
+                let own = if i == 5 { Own::Place } else { Own::None };
+                b.before.push(walked(i, &Entry { word: 10 + i, owed: i == 1, lasts: Lasts::Buffers, own }));
+            }
+            assert!(b.carry_counts_match(9, b.counts.moved));
+            assert!(!b.carry_counts_match(9, b.counts.moved + 1));
+            let mut snapshot = super::TableSnapshot::default();
+            let read = |k: u32| current[k as usize];
+            let mask = snapshot.dense_changes(&b, 9, 9, read).unwrap();
+            assert_eq!(mask, 0x108);
+            assert_eq!(snapshot.entries, current);
+            assert_eq!(snapshot.dense_changes(&b, 9, 8, read), None);
+            assert_eq!(snapshot.dense_changes(&b, 9, 9, |_| [0; 4]), None);
+            b.entries.swap(1, 2);
+            assert_eq!(snapshot.dense_changes(&b, 9, 9, read), None);
+            b.entries.swap(1, 2);
+            b.entries.pop();
+            assert_eq!(snapshot.dense_changes(&b, 9, 9, read), None);
+            b.entries.push(8);
+            b.reset_owing();
+            let dirty = 1 << Lasts::Buffers as u8;
+            let mut lasts = 0;
+            let mut i = 0;
+            while i < 9 {
+                if batch {
+                    i = b.carry_dense_run(i, mask, dirty, &mut lasts);
+                    if i == 9 { break; }
+                }
+                if current[i] == b.records[i] {
+                    if i == 5 { b.bytes.push(5); }
+                    b.carry_entry(i, i as u32, b.before[i], dirty, &mut lasts);
+                } else {
+                    b.mark_found(i as u32);
+                    let e = Entry { word: 99, owed: false, lasts: Lasts::Textures, own: Own::None };
+                    b.write_entry(i, 1, current[i], &e);
+                    b.note_owed(i as u32, e.owed, e.lasts, &mut lasts);
+                }
+                i += 1;
+            }
+            (b.words, b.entries, b.records, b.owed, b.owing, b.found, b.bytes, lasts)
+        };
+        assert_eq!(build(true), build(false));
     }
 
     #[test]
