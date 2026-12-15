@@ -116,6 +116,31 @@ pub(crate) fn stream_submit() -> bool {
     })
 }
 
+/// Parses `VODKA_THIN_STREAM_V2` (default off; enabled by `1`/`on`/`true`/`yes`).
+fn parse_stream_submit_v2(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+/// Default-off opt-in (`VODKA_THIN_STREAM_V2=1`, composes with/upgrades
+/// `VODKA_THIN_STREAM_SUBMIT=1`): stops treating `SYNC_CACHE` (which records
+/// nothing on the host list) as a stream blocker, and loops/re-checks for newly
+/// finished contiguous prefixes while waiting on straggler lists.
+pub(crate) fn stream_submit_v2() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = parse_stream_submit_v2(std::env::var("VODKA_THIN_STREAM_V2").ok().as_deref());
+        if enabled {
+            tracing::info!(
+                "VODKA_THIN_STREAM_V2=1: ignoring SYNC_CACHE hazard and re-checking finished prefixes while waiting"
+            );
+        }
+        enabled
+    })
+}
+
 /// Default ready-queue backlog threshold for `VODKA_THIN_BACKLOG_PRIO=1`.
 const DEFAULT_BACKLOG_THRESHOLD: usize = 4;
 
@@ -537,10 +562,15 @@ pub(super) struct Front {
     /// Set when `WAIT_VALUE*` or `WRITE32`/`WRITE64` is recorded; excludes the
     /// list from `HELD_SMALL` so value-sync lists stay eagerly translated.
     has_sync: bool,
-    /// Set when the list records any pipeline sync, value wait/write, copy, or
-    /// query resolve; published as `HAZARD_STREAM` on close so
-    /// `VODKA_THIN_STREAM_SUBMIT=1` never streams a prefix ahead of such a tail.
+    /// Set when the list records any pipeline sync wait, value wait/write, copy,
+    /// or query resolve; published as `HAZARD_STREAM` on close so
+    /// `VODKA_THIN_STREAM_SUBMIT=1` / `VODKA_THIN_STREAM_V2=1` never streams a
+    /// prefix ahead of such a tail.
     has_stream_hazard: bool,
+    /// Set when the list records `SYNC_CACHE` (which records nothing on the host
+    /// list); published as `HAZARD_SYNC_CACHE` so v1 keeps blocking on it while
+    /// `VODKA_THIN_STREAM_V2=1` allows streaming past it.
+    has_sync_cache: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
     /// list closed): kept until the next reset, as without the deferral.
     unrecorded: Vec<Vec<u8>>,
@@ -614,6 +644,7 @@ impl Front {
         self.has_prelude_setup = false;
         self.has_sync = false;
         self.has_stream_hazard = false;
+        self.has_sync_cache = false;
         self.retain(pipeline);
         self.put(RESET, &[pipeline as u64]);
     }
@@ -633,8 +664,11 @@ impl Front {
                 self.has_stream_hazard = true;
                 self.has_non_barrier_op = true;
             }
-            op if op == Plain::SYNC_CACHE as u64
-                || op == Plain::SYNC_WAIT as u64
+            op if op == Plain::SYNC_CACHE as u64 => {
+                self.has_sync_cache = true;
+                self.has_non_barrier_op = true;
+            }
+            op if op == Plain::SYNC_WAIT as u64
                 || op == Plain::COPY_BUFFER as u64
                 || op == Plain::COPY_RESOURCE as u64
                 || op == Plain::COPY_RESOURCE_X as u64
@@ -702,6 +736,9 @@ impl Front {
             }
             if self.has_stream_hazard {
                 flags |= HAZARD_STREAM;
+            }
+            if self.has_sync_cache {
+                flags |= HAZARD_SYNC_CACHE;
             }
             recording.prelude_hazard.store(flags, Release);
         }
@@ -1398,6 +1435,7 @@ const HAZARD_NONE: u8 = 0;
 const HAZARD_BARRIER_ONLY: u8 = 1 << 0;
 const HAZARD_PRELUDE_SETUP: u8 = 1 << 1;
 const HAZARD_STREAM: u8 = 1 << 2;
+const HAZARD_SYNC_CACHE: u8 = 1 << 3;
 
 #[derive(Default)]
 struct Inner {
@@ -1523,6 +1561,10 @@ impl Recording {
     }
 
     fn has_stream_hazard(&self) -> bool {
+        self.prelude_hazard.load(Acquire) & (HAZARD_STREAM | HAZARD_SYNC_CACHE) != 0
+    }
+
+    fn has_stream_hazard_v2(&self) -> bool {
         self.prelude_hazard.load(Acquire) & HAZARD_STREAM != 0
     }
 
@@ -2472,12 +2514,90 @@ impl SubmittedBatch {
         Some(prefix)
     }
 
-    /// Resolves and returns the translated host-side lists for `0..k`.
-    /// Must only be called with `k` returned by [`Self::ready_prefix_for_stream`].
-    pub(crate) fn take_prefix(&mut self, k: usize) -> Vec<This> {
-        debug_assert!(k <= self.slots.len() && self.resolved_prefix == 0);
-        let mut prefix = Vec::with_capacity(k);
-        for i in 0..k {
+    /// Returns the end index `end` (`resolved_prefix < end < total_lists`) of a
+    /// contiguous finished prefix starting at `resolved_prefix` that is safe to
+    /// stream ahead of the still-translating tail under `VODKA_THIN_STREAM_V2=1`.
+    /// Unlike v1, ignores `SYNC_CACHE` (which records nothing on the host list)
+    /// and supports multi-step prefix streaming via the moving `resolved_prefix`.
+    fn ready_prefix_for_stream_v2_with(&self, enabled: bool) -> Option<usize> {
+        if !enabled
+            || self.total_lists < 2
+            || self.has_duplicate
+            || self.merged
+            || self.pending.is_empty()
+            || self.resolved_prefix >= self.slots.len()
+        {
+            return None;
+        }
+        // Find the longest contiguous finished prefix starting at `resolved_prefix`.
+        let mut end = self.resolved_prefix;
+        for slot in &self.slots[self.resolved_prefix..] {
+            match slot {
+                None => end += 1,
+                Some(rec) if rec.done() => end += 1,
+                Some(_) => break,
+            }
+        }
+        if end == self.resolved_prefix || end >= self.slots.len() {
+            return None;
+        }
+        // Tail safety: never stream a prefix ahead of any tail list with a real
+        // stream hazard (`SYNC_WAIT`, `WAIT_VALUE*`, `WRITE32`/`WRITE64`,
+        // `COPY_*`/`COPY_TEXTURE`, `RESOLVE_QUERIES`), or a non-front list.
+        // `SYNC_CACHE` records nothing on the host list and does not block v2.
+        for slot in &self.slots[end..] {
+            match slot {
+                Some(rec) if !rec.has_stream_hazard_v2() => {}
+                _ => return None,
+            }
+        }
+        Some(end)
+    }
+
+    /// Whether the remaining unresolved suffix `resolved_prefix..` could still
+    /// yield a streamable v2 prefix once earlier slots finish translating.
+    fn can_stream_future_prefix_v2(&self) -> bool {
+        if self.total_lists < 2
+            || self.has_duplicate
+            || self.merged
+            || self.pending.is_empty()
+            || self.resolved_prefix + 1 >= self.slots.len()
+        {
+            return false;
+        }
+        // If any incomplete slot (or the last slot) has a real stream hazard or
+        // is a non-front list, no prefix before it can ever be streamed.
+        let mut first_incomplete = None;
+        for (i, slot) in self.slots.iter().enumerate().skip(self.resolved_prefix) {
+            if let Some(rec) = slot
+                && !rec.done()
+            {
+                first_incomplete = Some(i);
+                break;
+            }
+        }
+        let Some(first_inc) = first_incomplete else {
+            return false;
+        };
+        // Even if `first_inc` finishes, any slot after `first_inc` must be clean
+        // for a prefix ending at `first_inc + 1` (or later) to be streamable.
+        // If `first_inc` is already the last slot, completing it finishes the batch.
+        if first_inc + 1 >= self.slots.len() {
+            return false;
+        }
+        self.slots[first_inc + 1..]
+            .iter()
+            .all(|slot| matches!(slot, Some(rec) if !rec.has_stream_hazard_v2()))
+    }
+
+    /// Resolves and returns the translated host-side lists for `resolved_prefix..end`.
+    /// Must only be called with `end` returned by [`Self::ready_prefix_for_stream`]
+    /// or [`Self::ready_prefix_for_stream_v2`].
+    pub(crate) fn take_prefix(&mut self, end: usize) -> Vec<This> {
+        debug_assert!(self.resolved_prefix < end && end <= self.slots.len());
+        let start = self.resolved_prefix;
+        let mut prefix = Vec::with_capacity(end - start);
+        for i in start..end {
             let list = match &self.slots[i] {
                 None => self.out[i],
                 Some(recording) => {
@@ -2490,81 +2610,133 @@ impl SubmittedBatch {
             };
             prefix.push(list);
         }
-        self.resolved_prefix = k;
+        self.resolved_prefix = end;
         prefix
+    }
+
+    /// Drains pending translations until either all recordings are done, or
+    /// (when `stop_on_prefix` is true) a newly finished contiguous v2 prefix is
+    /// ready to stream ahead of still-translating stragglers.
+    fn drain_until(&mut self, stop_on_prefix: bool) -> Option<usize> {
+        if stop_on_prefix {
+            self.pending.retain(|r| !r.done());
+            if let Some(end) = self.ready_prefix_for_stream_v2_with(true) {
+                return Some(end);
+            }
+            if !self.can_stream_future_prefix_v2() {
+                return None;
+            }
+        }
+        if self.pending.is_empty() {
+            return None;
+        }
+        let threshold = self.threshold;
+        let mut inline_us = self.inline_us;
+        let mut inline_lists = self.inline_lists;
+        let mut run_inline = |rec: Arc<Recording>| {
+            let start = (threshold != 0).then(std::time::Instant::now);
+            rec.run_guarded();
+            if let Some(start) = start {
+                inline_us += start.elapsed().as_micros() as u64;
+                inline_lists += 1;
+            }
+        };
+        if let Some(rec) = self.first_inline.take() {
+            run_inline(rec);
+            if stop_on_prefix {
+                self.pending.retain(|r| !r.done());
+                if let Some(end) = self.ready_prefix_for_stream_v2_with(true) {
+                    self.inline_us = inline_us;
+                    self.inline_lists = inline_lists;
+                    return Some(end);
+                }
+            }
+        }
+        // Drain remaining incomplete recordings: prefer stealing any queued
+        // item in this batch over sleeping on an in-flight item.
+        let mut check_ready = true;
+        let mut result = None;
+        loop {
+            self.pending.retain(|r| !r.done());
+            if stop_on_prefix {
+                if let Some(end) = self.ready_prefix_for_stream_v2_with(true) {
+                    result = Some(end);
+                    break;
+                }
+                if !self.can_stream_future_prefix_v2() {
+                    break;
+                }
+            }
+            if self.pending.is_empty() {
+                break;
+            }
+            if check_ready {
+                let claimed = {
+                    let mut ready = held(&READY);
+                    let mut found = None;
+                    for rec in &self.pending {
+                        if let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec)) {
+                            found = ready.queue.remove(pos);
+                            break;
+                        }
+                    }
+                    found
+                };
+                if let Some(rec) = claimed {
+                    run_inline(rec);
+                    continue;
+                }
+                // All remaining recordings are closed and actively running on
+                // workers (none can be re-queued while `required` or with
+                // `SUBMITTING == 0`); skip re-locking `READY` unless a wait times out.
+                check_ready = false;
+            }
+            if self.demand_boost {
+                for rec in &self.pending {
+                    boost_owner(rec);
+                }
+            }
+            // Wait on the first incomplete slot when streaming so completing it
+            // unlocks the next contiguous prefix as early as possible; otherwise
+            // wait on the first (largest) pending recording.
+            let target = if stop_on_prefix {
+                self.slots[self.resolved_prefix..]
+                    .iter()
+                    .filter_map(|s| s.as_ref().filter(|r| !r.done()))
+                    .next()
+                    .unwrap_or(&self.pending[0])
+            } else {
+                &self.pending[0]
+            };
+            let inner = held(&target.inner);
+            if !target.done() {
+                let start = (threshold != 0).then(std::time::Instant::now);
+                let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
+                if !notified {
+                    check_ready = true;
+                }
+                if let Some(start) = start {
+                    self.sleep_us += start.elapsed().as_micros() as u64;
+                    self.waits += 1;
+                }
+            }
+        }
+        self.inline_us = inline_us;
+        self.inline_lists = inline_lists;
+        result
+    }
+
+    /// Waits/drains until a contiguous v2 prefix starting at `resolved_prefix`
+    /// is finished and safe to stream, or returns `None` if no further prefix
+    /// can be streamed (the caller should then call [`Self::finish`]).
+    pub(crate) fn wait_next_prefix_for_stream_v2(&mut self) -> Option<usize> {
+        self.drain_until(true)
     }
 
     /// Finishes waiting/translating all remaining lists in the batch and
     /// returns the resolved lists from `resolved_prefix..`.
     pub(crate) fn finish(mut self) -> Vec<This> {
-        if !self.pending.is_empty() {
-            let threshold = self.threshold;
-            let mut inline_us = self.inline_us;
-            let mut inline_lists = self.inline_lists;
-            let mut run_inline = |rec: Arc<Recording>| {
-                let start = (threshold != 0).then(std::time::Instant::now);
-                rec.run_guarded();
-                if let Some(start) = start {
-                    inline_us += start.elapsed().as_micros() as u64;
-                    inline_lists += 1;
-                }
-            };
-            if let Some(rec) = self.first_inline.take() {
-                run_inline(rec);
-            }
-            // Drain all remaining incomplete recordings: prefer stealing any
-            // queued item in this batch over sleeping on an in-flight item.
-            let mut check_ready = true;
-            loop {
-                self.pending.retain(|r| !r.done());
-                if self.pending.is_empty() {
-                    break;
-                }
-                if check_ready {
-                    let claimed = {
-                        let mut ready = held(&READY);
-                        let mut found = None;
-                        for rec in &self.pending {
-                            if let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec)) {
-                                found = ready.queue.remove(pos);
-                                break;
-                            }
-                        }
-                        found
-                    };
-                    if let Some(rec) = claimed {
-                        run_inline(rec);
-                        continue;
-                    }
-                    // All remaining recordings are closed and actively running on
-                    // workers (none can be re-queued while `required` or with
-                    // `SUBMITTING == 0`); skip re-locking `READY` unless a wait times out.
-                    check_ready = false;
-                }
-                if self.demand_boost {
-                    for rec in &self.pending {
-                        boost_owner(rec);
-                    }
-                }
-                // All remaining recordings are actively running on `larp-list-*`
-                // threads; wait on the first (largest) one.
-                let target = &self.pending[0];
-                let inner = held(&target.inner);
-                if !target.done() {
-                    let start = (threshold != 0).then(std::time::Instant::now);
-                    let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
-                    if !notified {
-                        check_ready = true;
-                    }
-                    if let Some(start) = start {
-                        self.sleep_us += start.elapsed().as_micros() as u64;
-                        self.waits += 1;
-                    }
-                }
-            }
-            self.inline_us = inline_us;
-            self.inline_lists = inline_lists;
-        }
+        let _ = self.drain_until(false);
         drop(self.priority.take());
         let last_done = if self.threshold != 0 && self.thin_t0.elapsed().as_micros() >= u128::from(self.threshold) {
             trace::last_done(&self.slots, self.thin_t0)
@@ -5481,5 +5653,144 @@ mod upload_tests {
         let p1 = make_rec(false, super::HAZARD_NONE, 0x2000);
         let none_done = make_batch(vec![Some(p0), Some(p1)], false, false);
         assert_eq!(none_done.ready_prefix_for_stream_with(true), None);
+    }
+
+    #[test]
+    fn stream_v2_switch_default_off_and_sync_cache_non_blocking() {
+        // VODKA_THIN_STREAM_V2 defaults off.
+        assert!(!super::parse_stream_submit_v2(None));
+        assert!(!super::parse_stream_submit_v2(Some("")));
+        assert!(!super::parse_stream_submit_v2(Some("0")));
+        assert!(!super::parse_stream_submit_v2(Some("false")));
+        assert!(super::parse_stream_submit_v2(Some("1")));
+        assert!(super::parse_stream_submit_v2(Some("TRUE")));
+        assert!(super::parse_stream_submit_v2(Some("on")));
+        assert!(super::parse_stream_submit_v2(Some("yes")));
+
+        // SYNC_CACHE sets HAZARD_SYNC_CACHE (blocked in v1, non-blocking in v2).
+        let mut sc = super::Front::default();
+        sc.begin(0, std::ptr::null());
+        sc.put(super::Plain::SYNC_CACHE as u64, &[0]);
+        let sc_rec = sc.recording.clone().unwrap();
+        sc.hand_over_with(true, false, 0);
+        assert!(sc_rec.has_stream_hazard(), "v1 should still block on SYNC_CACHE");
+        assert!(!sc_rec.has_stream_hazard_v2(), "v2 must not treat SYNC_CACHE as a hazard");
+
+        // All real hazards remain blocked in v2.
+        for hazard_op in [
+            super::Plain::SYNC_WAIT as u64,
+            super::Plain::WAIT_VALUE as u64,
+            super::Plain::WAIT_VALUE64 as u64,
+            super::Plain::WRITE32 as u64,
+            super::Plain::WRITE64 as u64,
+            super::Plain::COPY_BUFFER as u64,
+            super::Plain::COPY_RESOURCE as u64,
+            super::Plain::COPY_RESOURCE_X as u64,
+            super::Plain::COPY_MEMORY as u64,
+            super::Plain::RESOLVE_QUERIES as u64,
+            super::COPY_TEXTURE,
+        ] {
+            let mut f = super::Front::default();
+            f.begin(0, std::ptr::null());
+            f.put(hazard_op, &[0]);
+            let rec = f.recording.clone().unwrap();
+            f.hand_over_with(true, false, 0);
+            assert!(rec.has_stream_hazard_v2(), "v2 must block on real hazard op {hazard_op}");
+        }
+    }
+
+    #[test]
+    fn stream_v2_multi_step_prefix_streaming_and_sync_cache_tail() {
+        let make_rec = |done: bool, hazard: u8, back_addr: usize| {
+            let rec = Arc::new(super::Recording::new(0));
+            rec.prelude_hazard.store(hazard, super::Release);
+            rec.back_ptr.store(back_addr, super::Release);
+            if done {
+                rec.done.store(true, super::Release);
+                let mut inner = super::held(&rec.inner);
+                inner.closed = true;
+            }
+            rec
+        };
+
+        let make_batch = |slots: Vec<Option<Arc<super::Recording>>>| {
+            let total_lists = slots.len();
+            let pending: Vec<Arc<super::Recording>> = slots
+                .iter()
+                .filter_map(|s| s.as_ref().filter(|r| !r.done()).cloned())
+                .collect();
+            let out = vec![std::ptr::null(); total_lists];
+            super::SubmittedBatch {
+                thin_t0: std::time::Instant::now(),
+                threshold: 0,
+                demand_boost: false,
+                priority: None,
+                closed_us: 0,
+                inline_us: 0,
+                sleep_us: 0,
+                inline_lists: 0,
+                waits: 0,
+                incomplete: pending.len(),
+                total_lists,
+                has_duplicate: false,
+                merged: false,
+                out,
+                slots,
+                pending,
+                first_inline: None,
+                resolved_prefix: 0,
+            }
+        };
+
+        // Tail with only HAZARD_SYNC_CACHE: blocked in v1, allowed in v2.
+        let s0 = make_rec(true, super::HAZARD_NONE, 0x1000);
+        let s1 = make_rec(false, super::HAZARD_SYNC_CACHE, 0x2000);
+        let sync_cache_batch = make_batch(vec![Some(s0), Some(s1)]);
+        assert_eq!(sync_cache_batch.ready_prefix_for_stream_with(true), None);
+        assert_eq!(sync_cache_batch.ready_prefix_for_stream_v2_with(false), None);
+        assert_eq!(sync_cache_batch.ready_prefix_for_stream_v2_with(true), Some(1));
+
+        // Multi-step streaming: 3 pending lists complete one by one on a worker.
+        let r0 = make_rec(false, super::HAZARD_NONE, 0x1000);
+        let r1 = make_rec(false, super::HAZARD_SYNC_CACHE, 0x2000);
+        let r2 = make_rec(false, super::HAZARD_NONE, 0x3000);
+        let mut batch = make_batch(vec![Some(r0.clone()), Some(r1.clone()), Some(r2.clone())]);
+        assert_eq!(batch.ready_prefix_for_stream_v2_with(true), None);
+
+        // Complete r0 from another thread while `wait_next_prefix_for_stream_v2` waits.
+        let r0_w = r0.clone();
+        let t0 = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let mut inner = super::held(&r0_w.inner);
+            inner.closed = true;
+            r0_w.done.store(true, super::Release);
+            r0_w.moved.notify_all();
+        });
+        assert_eq!(batch.wait_next_prefix_for_stream_v2(), Some(1));
+        t0.join().unwrap();
+        assert_eq!(batch.take_prefix(1), vec![0x1000 as This]);
+
+        // Now complete r1 while `wait_next_prefix_for_stream_v2` waits for the second prefix.
+        let r1_w = r1.clone();
+        let t1 = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let mut inner = super::held(&r1_w.inner);
+            inner.closed = true;
+            r1_w.done.store(true, super::Release);
+            r1_w.moved.notify_all();
+        });
+        assert_eq!(batch.wait_next_prefix_for_stream_v2(), Some(2));
+        t1.join().unwrap();
+        assert_eq!(batch.take_prefix(2), vec![0x2000 as This]);
+
+        // Only the last list r2 remains: no further prefix can be streamed, finish resolves r2.
+        assert_eq!(batch.wait_next_prefix_for_stream_v2(), None);
+        {
+            let mut inner = super::held(&r2.inner);
+            inner.closed = true;
+            r2.done.store(true, super::Release);
+            r2.moved.notify_all();
+        }
+        assert_eq!(batch.finish(), vec![0x3000 as This]);
     }
 }

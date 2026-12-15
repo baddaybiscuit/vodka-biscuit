@@ -11420,6 +11420,18 @@ impl Host {
         latest > floor.max(done)
     }
 
+    /// Number of signalled submissions on host queue `of` that the card has
+    /// not yet completed, checked without taking locks.
+    pub(crate) fn queue_depth(&self, of: usize) -> u64 {
+        let latest = self.signalled[of].load(Ordering::Acquire);
+        if latest == 0 {
+            return 0;
+        }
+        // SAFETY: a plain query.
+        let done = unsafe { self.fences[of].GetCompletedValue() };
+        latest.saturating_sub(done)
+    }
+
     /// The flights of host queue `of` the card may still be running whose
     /// fence value is above `floor`, oldest first, each with what it
     /// touches (`None`: not known), given to `f` under the line's lock,

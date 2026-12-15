@@ -811,11 +811,13 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
-        // `VODKA_THIN_STREAM_SUBMIT=1`: on a graphics queue with `late` on and
-        // `LARP_SUBMIT_AHEAD` off, submit a contiguous already-translated prefix
-        // immediately while remaining lists finish translating on workers.
+        // `VODKA_THIN_STREAM_SUBMIT=1` / `VODKA_THIN_STREAM_V2=1`: on a graphics
+        // queue with `late` on and `LARP_SUBMIT_AHEAD` off, submit contiguous
+        // already-translated prefixes immediately while remaining lists finish
+        // translating on workers.
+        let stream_v2 = crate::list::thin_stream_submit_v2();
         if crate::list::thin_on()
-            && crate::list::thin_stream_submit()
+            && (crate::list::thin_stream_submit() || stream_v2)
             && !this.is_null()
             && !crate::submitahead::on()
             && crate::host::late()
@@ -823,6 +825,76 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             && lists.len() >= 2
         {
             let mut batch = crate::list::thin_submit_begin(lists);
+            if stream_v2 {
+                let mut streamed_all: Vec<This> = Vec::new();
+                let mut streamed_pieces = 0usize;
+                // Stream at most two prefixes (at most three pieces total including tail).
+                while streamed_pieces < 2 {
+                    let Some(end) = batch.wait_next_prefix_for_stream_v2() else {
+                        break;
+                    };
+                    if !lock(&queue(this).held).is_empty() {
+                        break;
+                    }
+                    let prefix = batch.take_prefix(end);
+                    if crate::host::sendprep::prefix_safe_for_stream(&prefix) {
+                        larp_tracy::title_thread_name("title: submits");
+                        let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+                        #[cfg(feature = "diagnostics")]
+                        crate::passes::submitted(
+                            this as usize,
+                            queue(this).kind,
+                            prefix.iter().flat_map(|&l| crate::list::host_parts(l)),
+                        );
+                        submit_cut_inner(this, &prefix, false);
+                        streamed_all.extend_from_slice(&prefix);
+                        streamed_pieces += 1;
+                    } else {
+                        // Prefix failed readback/wait/sync check: finish tail and submit
+                        // the remaining batch together in original order.
+                        let tail = batch.finish();
+                        let mut rest = prefix;
+                        rest.extend_from_slice(&tail);
+                        larp_tracy::title_thread_name("title: submits");
+                        let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+                        #[cfg(feature = "diagnostics")]
+                        crate::passes::submitted(
+                            this as usize,
+                            queue(this).kind,
+                            rest.iter().flat_map(|&l| crate::list::host_parts(l)),
+                        );
+                        if streamed_pieces == 0 {
+                            submit_cut(this, &rest);
+                        } else {
+                            if !rest.is_empty() {
+                                submit_cut_inner(this, &rest, false);
+                            }
+                            streamed_all.extend_from_slice(&rest);
+                            crate::dlssfg::submitted(&streamed_all);
+                        }
+                        return;
+                    }
+                }
+                let tail = batch.finish();
+                larp_tracy::title_thread_name("title: submits");
+                let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+                #[cfg(feature = "diagnostics")]
+                crate::passes::submitted(
+                    this as usize,
+                    queue(this).kind,
+                    tail.iter().flat_map(|&l| crate::list::host_parts(l)),
+                );
+                if streamed_pieces > 0 {
+                    if !tail.is_empty() {
+                        submit_cut_inner(this, &tail, false);
+                    }
+                    streamed_all.extend_from_slice(&tail);
+                    crate::dlssfg::submitted(&streamed_all);
+                } else {
+                    submit_cut(this, &tail);
+                }
+                return;
+            }
             if let Some(k) = batch.ready_prefix_for_stream()
                 && lock(&queue(this).held).is_empty()
             {

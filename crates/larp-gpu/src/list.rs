@@ -3241,6 +3241,11 @@ pub(crate) fn thin_stream_submit() -> bool {
     thin::stream_submit()
 }
 
+/// Whether `VODKA_THIN_STREAM_V2=1` is enabled.
+pub(crate) fn thin_stream_submit_v2() -> bool {
+    thin::stream_submit_v2()
+}
+
 /// Begins a thin-list submission without blocking yet, allowing `queue::execute`
 /// to stream a finished prefix under `VODKA_THIN_STREAM_SUBMIT=1`.
 pub(crate) fn thin_submit_begin(lists: &[This]) -> thin::SubmittedBatch {
