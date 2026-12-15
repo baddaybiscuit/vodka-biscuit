@@ -413,6 +413,9 @@ const TURBO_PRESET_ENV: &[(&str, &str)] = &[
     ("VODKA_CHAIN_SMALL_LISTS", "1"),
     ("VODKA_TLAS_REFIT", "1"),
     ("VODKA_SENDPREP_SPLIT_READBACK", "1"),
+    ("VODKA_HEAP_DIRECT_V2", "1"),
+    ("VODKA_LAZY_DEPTH_TWINS_V2", "1"),
+    ("LARP_THIN_THREADS", "4"),
 ];
 
 fn apply_turbo_preset(child: &mut Command, has_user_env: impl Fn(&str) -> bool) {
