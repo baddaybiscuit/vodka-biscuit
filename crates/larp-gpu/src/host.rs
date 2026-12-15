@@ -17119,6 +17119,7 @@ impl Host {
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
     ) -> Option<bool> {
+        crate::topology::submit();
         let _zone = larp_tracy::zone!("present: copy and Present");
         let texture = &shown.texture;
         // SAFETY: a live resource.

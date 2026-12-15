@@ -597,7 +597,15 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     };
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
-    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let made = if matches!(kind, Kind::Upload) && crate::perf_flags::heap_not_zeroed() {
+        let mut upload = desc;
+        upload.Flags |= D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
+        // SAFETY: same upload heap, with a fallback for older runtimes.
+        unsafe { device.CreateHeap(&upload, &mut heap).or_else(|_| device.CreateHeap(&desc, &mut heap)) }
+    } else {
+        // SAFETY: plain creation.
+        unsafe { device.CreateHeap(&desc, &mut heap) }
+    };
     let error = made.as_ref().err().map(|e| e.code());
     let Some(heap) = made.ok().and(heap) else {
         if len == 0 {

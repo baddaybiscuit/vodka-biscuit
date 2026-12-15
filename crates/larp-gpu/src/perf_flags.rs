@@ -91,3 +91,12 @@ mod tests {
         }
     }
 }
+
+pub(crate) fn opt_in(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("1")
+}
+
+pub(crate) fn heap_not_zeroed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| opt_in(std::env::var("VODKA_HEAP_NOT_ZEROED").ok().as_deref()))
+}
