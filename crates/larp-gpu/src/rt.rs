@@ -1370,7 +1370,7 @@ mod generation_tests {
             access.recheck_scratch(dest, gpu, range, 1024)?;
             Some(v.record_on(1024, true, 3))
         };
-        assert!(prepare(super::title_scratch(0, &[], 256)).is_none());
+        assert!(prepare(super::title_scratch(0, &[], 256).map(|(g, r, _)| (g, r))).is_none());
         assert!(prepare(super::checked_title_scratch(0x1001, 1024, 256)).is_none());
         assert!(prepare(super::checked_title_scratch(0x1000, 512, 256)).is_none());
         assert!(!COPY_ACCESS.lock().unwrap().contains_key(&dest));
@@ -3275,7 +3275,7 @@ struct Job {
     /// A build's: its range of the title's scratch buffer, the host address, the bytes,
     /// and its backing host resource ([`title_scratch`]). `None` for a rehydrate's: the
     /// title gives a rehydrate no scratch, and the layer's own is used.
-    scratch: Option<(u64, u64)>,
+    scratch: Option<(u64, u64, ID3D12Resource)>,
     /// Bottom level: input shadow copies for `VODKA_RTAS_OPT_V2=1` unchanged-BLAS check.
     input_copies: Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
     /// Where the title asks for the structure's compacted size (its post-build
@@ -3384,7 +3384,7 @@ fn checked_title_scratch(gpu: u64, range: u64, need: u64) -> Option<(u64, u64)> 
 /// (`crate::shadow`, `owned_copy`), kept by the list it is used on; between batches that
 /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
 /// counted, when missing, unowned, misaligned or too short.
-fn title_scratch(at: u64, all: &[u64], need: u64) -> Option<(u64, u64)> {
+fn title_scratch(at: u64, all: &[u64], need: u64) -> Option<(u64, u64, ID3D12Resource)> {
     if at == 0 {
         C[C_SCRATCH_NONE].fetch_add(1, Ordering::Relaxed);
         return None;
@@ -3403,8 +3403,9 @@ fn title_scratch(at: u64, all: &[u64], need: u64) -> Option<(u64, u64)> {
     let left = copy.left(at);
     let range = scratch_range(all, at, left);
     let scratch = checked_title_scratch(copy.gpu(at), range, need)?;
+    let resource = copy.buffer.clone();
     COPIES.with(|c| c.borrow_mut().push((copy, at, range)));
-    Some(scratch)
+    Some((scratch.0, scratch.1, resource))
 }
 
 fn ordered_scratch_addresses(addresses: &[u64]) -> std::borrow::Cow<'_, [u64]> {
@@ -4046,6 +4047,22 @@ fn parse_rtas_opt_v2(val: Option<&std::ffi::OsStr>) -> bool {
 fn rtas_opt_v2_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| parse_rtas_opt_v2(std::env::var_os("VODKA_RTAS_OPT_V2").as_deref()))
+}
+
+fn parse_rtas_scoped_barriers(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| v == "1")
+}
+
+/// Opt-in (`VODKA_RTAS_SCOPED_BARRIERS=1`, default off):
+/// Scopes inter-build RTAS UAV barriers to the actual resolved destination,
+/// layer scratch, and title scratch `ID3D12Resource`s (falling back to a global
+/// `NULL` UAV barrier whenever any resource is unresolved), while preserving
+/// both level barriers (`TLAS <-> BLAS`) and without any BLAS skipping.
+fn rtas_scoped_barriers_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_rtas_scoped_barriers(std::env::var_os("VODKA_RTAS_SCOPED_BARRIERS").as_deref())
+    })
 }
 
 const DEFAULT_TLAS_REFIT_INTERVAL: u32 = 8;
@@ -5190,11 +5207,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // The distinct destination resources of `descs`, for scoped UAV barriers
     // around the builds (several builds may share one block resource).
     let mut build_resources: Vec<ID3D12Resource> = Vec::new();
-    // Resolved title scratch resources when `VODKA_RTAS_OPT_V2=1`, so inter-build
-    // barriers can be scoped rather than falling back to a global UAV barrier.
+    // Resolved title scratch resources when `VODKA_RTAS_SCOPED_BARRIERS=1`
+    // (or `VODKA_RTAS_OPT_V2=1`), so inter-build barriers can be scoped rather
+    // than falling back to a global UAV barrier.
     let mut title_scratch_resources: Vec<ID3D12Resource> = Vec::new();
     let mut unresolved_title_scratch = false;
     let rtas_opt_v2 = rtas_opt_v2_on();
+    let rtas_scoped_barriers = rtas_scoped_barriers_on() || rtas_opt_v2;
     let tlas_refit = tlas_refit_on();
     let tlas_interval = tlas_refit_interval();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
@@ -5257,12 +5276,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let need = job.scratch_size(updating);
             // The title's scratch (a host address), or `None`: a range of
             // the layer's buffer, its offset given at publication.
-            let title_scratch = match job.scratch {
-                Some((gpu, range)) => {
-                    let Some(at) = access.recheck_scratch(job.dest, gpu, range, need) else { continue };
-                    Some(at)
+            let (title_scratch, title_scratch_res) = match &job.scratch {
+                Some((gpu, range, scratch_res)) => {
+                    let Some(at) = access.recheck_scratch(job.dest, *gpu, *range, need) else { continue };
+                    (Some(at), Some(scratch_res.clone()))
                 }
-                None => None,
+                None => (None, None),
             };
             let instances = next_indexed(&tables, &mut table_cursor, k);
             if job.top {
@@ -5357,6 +5376,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 (_, _, true) => C_UPDATES,
                 _ => C_BUILDS,
             };
+            if let Some(scratch_res) = &title_scratch_res {
+                if rtas_scoped_barriers {
+                    collect_build_resource(&mut title_scratch_resources, scratch_res);
+                } else {
+                    unresolved_title_scratch = true;
+                }
+            }
             accepted.push(AcceptedBuild {
                 k,
                 dest: job.dest,
@@ -5563,7 +5589,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
         // Whether any build's scratch is the title's without a resolved resource
-        // (always true when `VODKA_RTAS_OPT_V2=0`, so an inter-build barrier stays global).
+        // (always true when both `VODKA_RTAS_SCOPED_BARRIERS=0` and
+        // `VODKA_RTAS_OPT_V2=0`, so an inter-build barrier stays global).
         let mut batch = (descs.len() > 1).then(BuildBatch::default);
         for ((desc, k, slot), (at, scratch_size, result_size)) in descs.iter_mut().zip(build_memory) {
             desc.ScratchAccelerationStructureData = match at {
@@ -5702,8 +5729,8 @@ impl BuildBatch {
 mod uav_barrier_tests {
     use super::{
         BlasSkipCandidate, BuildBatch, ExistingBlasState, FastTraceMode, build_barriers, build_barriers_with_scratch,
-        can_skip_unchanged_blas, fast_trace_flags_with, parse_rtas_opt_v2, rtas_opt_on, rtas_opt_v2_on,
-        scoped_uav_barriers, uav_barrier, uav_barriers_or_global,
+        can_skip_unchanged_blas, fast_trace_flags_with, parse_rtas_opt_v2, parse_rtas_scoped_barriers, rtas_opt_on,
+        rtas_opt_v2_on, rtas_scoped_barriers_on, scoped_uav_barriers, uav_barrier, uav_barriers_or_global,
     };
     use std::ffi::OsStr;
     use windows::Win32::Graphics::Direct3D12::{
@@ -5784,6 +5811,18 @@ mod uav_barrier_tests {
         assert!(!parse_rtas_opt_v2(Some(OsStr::new("0"))));
         assert!(!parse_rtas_opt_v2(Some(OsStr::new("true"))));
         assert!(parse_rtas_opt_v2(Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn rtas_scoped_barriers_env_parsing_and_default_off() {
+        if std::env::var_os("VODKA_RTAS_SCOPED_BARRIERS").is_none() {
+            assert!(!rtas_scoped_barriers_on());
+        }
+        assert!(!parse_rtas_scoped_barriers(None));
+        assert!(!parse_rtas_scoped_barriers(Some(OsStr::new(""))));
+        assert!(!parse_rtas_scoped_barriers(Some(OsStr::new("0"))));
+        assert!(!parse_rtas_scoped_barriers(Some(OsStr::new("true"))));
+        assert!(parse_rtas_scoped_barriers(Some(OsStr::new("1"))));
     }
 
     #[test]
@@ -8849,6 +8888,39 @@ mod cpu_overhaul_tests {
         assert!(many.buffers.spilled(), "more than the inline eight");
         assert_eq!(many.buffers.len(), buffers.len());
         assert_scoped(&many.barriers(), &buffers.iter().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn build_barriers_with_scratch_scopes_or_falls_back_to_global() {
+        let Some(device) = warp_device() else {
+            eprintln!("no WARP device: scoped RTAS scratch barrier check skipped");
+            return;
+        };
+        let dest_a = warp_buffer(&device).expect("dest A");
+        let dest_b = warp_buffer(&device).expect("dest B");
+        let layer_scratch = warp_buffer(&device).expect("layer scratch");
+        let title_scratch = warp_buffer(&device).expect("title scratch");
+
+        // Resolved dest + layer scratch + title scratch (with duplicate) -> deduplicated scoped barriers.
+        let scoped = super::build_barriers_with_scratch(
+            &[dest_a.clone(), dest_b.clone()],
+            Some(&layer_scratch),
+            &[title_scratch.clone(), dest_a.clone()],
+            false,
+        );
+        assert_scoped(&scoped, &[&dest_a, &dest_b, &layer_scratch, &title_scratch]);
+
+        // Unresolved title scratch -> single global NULL UAV barrier even when other resources are known.
+        let global = super::build_barriers_with_scratch(
+            &[dest_a, dest_b],
+            Some(&layer_scratch),
+            &[title_scratch],
+            true,
+        );
+        assert_eq!(global.len(), 1);
+        assert_eq!(global[0].Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
+        // SAFETY: UAV barrier just built.
+        assert!(unsafe { global[0].Anonymous.UAV.pResource.is_none() });
     }
 
     /// A standalone WARP device (none: no WARP here).
