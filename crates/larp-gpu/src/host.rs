@@ -11394,10 +11394,13 @@ impl Host {
         // `ExecuteCommandLists` batch when submitting title work asynchronously
         // on `GRAPHICS` (never mix helper sends into `execute_own` present copies).
         let mut prelude_sends = (late && !own && queue == crate::queues::GRAPHICS && coalesce_sends()).then(PreludeSends::default);
+        let fast_present = should_fast_present_submit(own, fast_present_async());
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
-        self.object_send(this_submission, prelude_sends.as_mut());
+        if !fast_present {
+            self.object_send(this_submission, prelude_sends.as_mut());
+        }
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -11436,7 +11439,7 @@ impl Host {
         // Drain the heap while the CPU is still preparing. The late drain
         // covers writes announced during preparation. It can share the copy
         // fence with this drain if neither needs an early graphics wait.
-        if crate::heapfeed::queued() {
+        if !fast_present && crate::heapfeed::queued() {
             crate::submitzones::to(crate::submitzones::Place::SmallSend);
             self.heap_send(this_submission, prelude_sends.as_mut());
         }
@@ -11677,17 +11680,19 @@ impl Host {
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
         }
-        // The pieces' uploads (`crate::pieces`): ahead of everything of
-        // this submission.
-        crate::submitzones::to(crate::submitzones::Place::PiecesSend);
-        self.pieces_send(this_submission);
-        // Textures of the title's events (`crate::texevents`): their copies
-        // ahead of this submission's lists, then the slots the events wrote.
-        // Flush alias-pool tile mappings first in case any texture target is
-        // a newly created tiled alias-pool member.
-        crate::poolheap::send(self);
-        crate::submitzones::to(crate::submitzones::Place::TextureSend);
-        self.texture_send(this_submission, prelude_sends.as_mut());
+        if !fast_present {
+            // The pieces' uploads (`crate::pieces`): ahead of everything of
+            // this submission.
+            crate::submitzones::to(crate::submitzones::Place::PiecesSend);
+            self.pieces_send(this_submission);
+            // Textures of the title's events (`crate::texevents`): their copies
+            // ahead of this submission's lists, then the slots the events wrote.
+            // Flush alias-pool tile mappings first in case any texture target is
+            // a newly created tiled alias-pool member.
+            crate::poolheap::send(self);
+            crate::submitzones::to(crate::submitzones::Place::TextureSend);
+            self.texture_send(this_submission, prelude_sends.as_mut());
+        }
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -11730,37 +11735,46 @@ impl Host {
         crate::bufobj::check::sweep();
         #[cfg(feature = "diagnostics")]
         crate::shadow::object_check_sweep();
-        // Taken buffers' and buffer objects' bytes
-        // (`crate::shadow::owned_sends`): up ahead of everything.
-        crate::submitzones::to(crate::submitzones::Place::SmallSend);
-        if crate::shadow::owned_sends_waiting() {
-            self.small_send(this_submission, prelude_sends.as_mut());
-        }
-        // Drain the fed-heap writes announced during preparation. The
-        // submission's lists run behind both the scatter and copy queues.
-        if crate::heapfeed::queued() {
-            self.heap_send(this_submission, prelude_sends.as_mut());
-        }
-        // `LARP_HEAP_DIRECT` / `LARP_OBJECT_DIRECT`: past the last take of
-        // queued heap copies and object uploads, cut this submission so writes
-        // in place decided before it land before the GPU sees it.
-        crate::heapfeed::cut(this_submission);
-        // P0: `EXECUTED` must reach this cut on every path past it; fired
-        // after the execute below, with the drop as backstop.
-        let mut cut_executed = CutExecuted::executed(this_submission);
-        // Signal after the copy uploads so the fence can complete during
-        // tile mapping and the rest of submission preparation.
-        self.signal_copies();
-        // Tile mappings of reserved buffers (`crate::sparse`): the memory of
-        // what the lists of this submission and later ones use, on the
-        // graphics queue ahead of them.
-        crate::sparse::send(self);
-        // Tile mappings of the alias pool's reserved copies (`crate::poolheap`),
-        // likewise ahead of the lists (larpcity/larp#5693).
-        crate::poolheap::send(self);
+        let mut cut_executed = if !fast_present {
+            // Taken buffers' and buffer objects' bytes
+            // (`crate::shadow::owned_sends`): up ahead of everything.
+            crate::submitzones::to(crate::submitzones::Place::SmallSend);
+            if crate::shadow::owned_sends_waiting() {
+                self.small_send(this_submission, prelude_sends.as_mut());
+            }
+            // Drain the fed-heap writes announced during preparation. The
+            // submission's lists run behind both the scatter and copy queues.
+            if crate::heapfeed::queued() {
+                self.heap_send(this_submission, prelude_sends.as_mut());
+            }
+            // `LARP_HEAP_DIRECT` / `LARP_OBJECT_DIRECT`: past the last take of
+            // queued heap copies and object uploads, cut this submission so writes
+            // in place decided before it land before the GPU sees it.
+            crate::heapfeed::cut(this_submission);
+            // P0: `EXECUTED` must reach this cut on every path past it; fired
+            // after the execute below, with the drop as backstop.
+            let cut_executed = CutExecuted::executed(this_submission);
+            // Signal after the copy uploads so the fence can complete during
+            // tile mapping and the rest of submission preparation.
+            self.signal_copies();
+            // Tile mappings of reserved buffers (`crate::sparse`): the memory of
+            // what the lists of this submission and later ones use, on the
+            // graphics queue ahead of them.
+            crate::sparse::send(self);
+            // Tile mappings of the alias pool's reserved copies (`crate::poolheap`),
+            // likewise ahead of the lists (larpcity/larp#5693).
+            crate::poolheap::send(self);
+            Some(cut_executed)
+        } else {
+            None
+        };
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
-        let card = self.card_before(&back, flown, tail.as_ref(), prelude_sends.as_mut());
+        let card = if !fast_present {
+            self.card_before(&back, flown, tail.as_ref(), prelude_sends.as_mut())
+        } else {
+            None
+        };
         if let Some(tail) = tail {
             tail.close(this_submission, &mut lists);
         }
@@ -11818,6 +11832,12 @@ impl Host {
         };
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
+            let split_prelude = should_split_async_prelude_sends(
+                fast_present_async(),
+                crate::queues::async_compute(),
+                defer_sends_signal,
+                !lists.is_empty(),
+            );
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
                 // queues one at a time ([`Host::behind_fetch`]).
@@ -11826,6 +11846,13 @@ impl Host {
                     self.behind_fetch();
                     order
                 });
+                // When async compute is on and `VODKA_FAST_PRESENT_ASYNC=1`,
+                // insert a fence group boundary at the end of `prelude_sends`
+                // so `sends_at` signals right after the short upload lists
+                // instead of dragging behind the full graphics draw batch.
+                if split_prelude {
+                    ends.insert(0, 0);
+                }
                 // Prepend coalesced `GRAPHICS` helper lists into this batch and
                 // shift group end indices accordingly.
                 if let Some(ref mut prelude) = prelude_sends {
@@ -11837,15 +11864,20 @@ impl Host {
                 // Behind every copy the copy queue was sent so far, whichever
                 // thread queued it: the lists may read what any of them copies,
                 // AND `pieces_send`/`small_send`/`heap_send` (which run even on
-                // `execute_own` submissions) tie copy-queue command allocators
-                // (`keep_copy`), retired upload/dst buffers (`retire`), and
-                // staging arenas to `this_submission`'s completion on `queue`.
-                // Skipping this wait on `own` lets a 0.05 ms Present finish and
-                // reset/free copy-queue allocators & buffers mid-DMA (0x887A0006).
-                self.behind_copies(queue);
+                // `execute_own` submissions unless `fast_present` skipped them)
+                // tie copy-queue command allocators (`keep_copy`), retired
+                // upload/dst buffers (`retire`), and staging arenas to
+                // `this_submission`'s completion on `queue`.
+                // Skipping this wait on `own` is only safe when `fast_present`
+                // skipped all copy-queue drains for `this_submission`.
+                if !fast_present {
+                    self.behind_copies(queue);
+                }
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
-            cut_executed.fire();
+            if let Some(ref mut cut_executed) = cut_executed {
+                cut_executed.fire();
+            }
             self.card_sent(queue);
             lists.clear();
             SUBMIT_LISTS.set(lists);
@@ -11868,7 +11900,7 @@ impl Host {
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs = Vec::new();
             let mut writes = Vec::new();
-            let mut group = 0;
+            let mut group = usize::from(split_prelude);
             for list in runs {
                 if list.has_dirty(DIRTY_CARD_CLOSED) {
                     for (copy, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
@@ -12027,7 +12059,9 @@ impl Host {
             }
             let _ = (i, started);
         }
-        cut_executed.fire();
+        if let Some(ref mut cut_executed) = cut_executed {
+            cut_executed.fire();
+        }
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::Release);
         let gpu = prepared.elapsed();
@@ -19517,5 +19551,77 @@ mod inline_tiny_copies_tests {
         assert!(!should_inline_tiny_copies(1024, None, false, true));
         assert!(!should_inline_tiny_copies(1024, limit, true, true));
         assert!(!should_inline_tiny_copies(1024, limit, false, false));
+    }
+}
+
+fn parse_fast_present_async(val: Option<&str>) -> bool {
+    val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Default-off opt-in (`VODKA_FAST_PRESENT_ASYNC=1`) enabling:
+/// - F2A: Fast Present on `execute_own` (`own=true`), skipping unrelated
+///   next-frame upload drains (`object_send`, `heap_send`, `pieces_send`,
+///   `texture_send`, `small_send`, `card_before`, `behind_copies`) that
+///   Present's own copy list does not depend on.
+/// - F2C: Async-compute `PreludeSends` unblock, splitting the fence signal
+///   right after coalesced prelude uploads when `async_compute()` is on so
+///   `sends_at` does not drag behind a multi-millisecond graphics draw batch.
+fn fast_present_async() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_fast_present_async(std::env::var("VODKA_FAST_PRESENT_ASYNC").ok().as_deref()))
+}
+
+fn should_fast_present_submit(own: bool, enabled: bool) -> bool {
+    own && enabled
+}
+
+fn should_split_async_prelude_sends(enabled: bool, async_compute: bool, defer_sends_signal: bool, has_main_lists: bool) -> bool {
+    enabled && async_compute && defer_sends_signal && has_main_lists
+}
+
+#[cfg(test)]
+mod fast_present_async_tests {
+    use super::*;
+
+    #[test]
+    fn env_parsing_defaults_off_and_accepts_truthy_values() {
+        assert!(!parse_fast_present_async(None));
+        assert!(!parse_fast_present_async(Some("")));
+        assert!(!parse_fast_present_async(Some("0")));
+        assert!(!parse_fast_present_async(Some("false")));
+        assert!(!parse_fast_present_async(Some("off")));
+        assert!(parse_fast_present_async(Some("1")));
+        assert!(parse_fast_present_async(Some("true")));
+        assert!(parse_fast_present_async(Some("YES")));
+        assert!(parse_fast_present_async(Some(" on ")));
+    }
+
+    #[test]
+    fn fast_present_gating_requires_own_and_flag() {
+        assert!(!should_fast_present_submit(false, false));
+        assert!(!should_fast_present_submit(true, false));
+        assert!(!should_fast_present_submit(false, true));
+        assert!(should_fast_present_submit(true, true));
+    }
+
+    #[test]
+    fn async_prelude_split_gating_and_group_end_shifting() {
+        assert!(!should_split_async_prelude_sends(false, true, true, true));
+        assert!(!should_split_async_prelude_sends(true, false, true, true));
+        assert!(!should_split_async_prelude_sends(true, true, false, true));
+        assert!(!should_split_async_prelude_sends(true, true, true, false));
+        assert!(should_split_async_prelude_sends(true, true, true, true));
+
+        // Verify that inserting 0 before prepend_batch places the prelude boundary
+        // at index 0 (marks[0]) while preserving existing write-mark group indices
+        // at marks[1..].
+        let mut prelude = vec!["p0", "p1"];
+        let mut lists = vec!["g0", "g1", "g2"];
+        let mut ends = vec![1usize];
+        ends.insert(0, 0);
+        prepend_batch(&mut prelude, &mut lists, &mut ends);
+        ends.retain(|&end| end < lists.len());
+        assert_eq!(lists, vec!["p0", "p1", "g0", "g1", "g2"]);
+        assert_eq!(ends, vec![2, 3]);
     }
 }
