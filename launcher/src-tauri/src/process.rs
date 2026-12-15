@@ -417,6 +417,7 @@ const TURBO_PRESET_ENV: &[(&str, &str)] = &[
     ("VODKA_LAZY_DEPTH_TWINS_V2", "1"),
     ("LARP_THIN_THREADS", "4"),
     ("VODKA_SHADOW_PS_STRIP", "1"),
+    ("VODKA_L_LOAD_DISTANCE", "1"),
 ];
 
 fn apply_turbo_preset(child: &mut Command, has_user_env: impl Fn(&str) -> bool) {
