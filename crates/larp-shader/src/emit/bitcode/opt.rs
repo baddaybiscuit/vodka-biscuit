@@ -71,11 +71,14 @@ thread_local! {
     static TEST_LOAD_DISTANCE: std::cell::Cell<Option<Option<usize>>> = const { std::cell::Cell::new(None) };
     static TEST_HANDLE_DISTANCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_RAW_CONTAINMENT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_BLACKWELL_OCCUPANCY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 const DEFAULT_LOAD_DISTANCE_MAX: usize = 32;
 const HANDLE_DISTANCE_MAX_INSTS: usize = 32;
 const RAW_CONTAINMENT_MAX_DIST: usize = 64;
+const BLACKWELL_OCC_MAX_DIST: usize = 32;
+const BLACKWELL_OCC_LICM_MAX_HOIST: usize = 16;
 
 fn parse_env_bool(val: &str) -> bool {
     matches!(val.trim(), "1" | "true" | "TRUE" | "on" | "ON")
@@ -155,6 +158,25 @@ pub(crate) fn raw_containment_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("VODKA_L_RAW_CONTAINMENT")
+            .ok()
+            .is_some_and(|v| parse_env_bool(&v))
+    })
+}
+
+/// `VODKA_BLACKWELL_OCCUPANCY=1`: caps VGPR live-range bloat on high-pressure
+/// shaders by making `place_descriptors` phase-local (refusing to hoist across
+/// >32 insts or intervening texture/sample ops), bounding `DOM_LOADS` reuse so
+/// dominating loads are not kept live across loop boundaries or >32 insts, and
+/// budgeting `hoist_loop_invariant` on large loops. Default off; included in
+/// `crate::SWITCHES`.
+pub(crate) fn blackwell_occupancy_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_BLACKWELL_OCCUPANCY.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VODKA_BLACKWELL_OCCUPANCY")
             .ok()
             .is_some_and(|v| parse_env_bool(&v))
     })
@@ -585,6 +607,37 @@ impl Tree {
             .map(|h| h.map(|h| self.idom[h]))
             .collect()
     }
+
+    /// For each block, the header of the innermost natural loop containing it.
+    fn innermost_loop_headers(&self) -> Vec<Option<usize>> {
+        let mut headers = vec![None::<usize>; self.preds.len()];
+        let mut seen = vec![usize::MAX; self.preds.len()];
+        for &header in &self.order[1..] {
+            let mut stack = Vec::new();
+            for &tail in &self.preds[header] {
+                if self.common(header, tail) == header {
+                    stack.push(tail);
+                }
+            }
+            if stack.is_empty() {
+                continue;
+            }
+            stack.push(header);
+            while let Some(b) = stack.pop() {
+                if seen[b] == header {
+                    continue;
+                }
+                seen[b] = header;
+                if headers[b].is_none_or(|old| self.depth[header] > self.depth[old]) {
+                    headers[b] = Some(header);
+                }
+                if b != header {
+                    stack.extend(&self.preds[b]);
+                }
+            }
+        }
+        headers
+    }
 }
 
 struct RawRead {
@@ -603,6 +656,8 @@ struct DescriptorValue {
     common: usize,
     move_to: Option<usize>,
     across_blocks: bool,
+    forced_by_user: bool,
+    occs: Vec<(usize, u32)>,
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -4177,6 +4232,7 @@ impl Module {
     /// participate, so a loop phi, a lane read or a program buffer read
     /// stops motion through every expression depending on it.
     fn place_descriptors(&mut self) {
+        let blackwell_occ = blackwell_occupancy_enabled();
         let tree = self.dominator_tree();
         let preheader = tree.loop_preheaders();
         let outside_loops = |mut b: usize| {
@@ -4216,11 +4272,14 @@ impl Module {
                         common: b,
                         move_to: None,
                         across_blocks: false,
+                        forced_by_user: false,
+                        occs: Vec::new(),
                     });
                     n
                 });
                 numbers[i as usize] = Some(n);
                 let value = &mut values[n];
+                value.occs.push((b, i));
                 value.across_blocks |= b != value.common;
                 value.common = tree.common(b, value.common);
                 if target && (value.across_blocks || preheader[b].is_some()) {
@@ -4231,19 +4290,69 @@ impl Module {
 
         // Visit users before their operands. Each operand must dominate
         // both its original occurrences and the new place of its user.
+        let num_blocks = self.blocks.len();
         for n in (0..values.len()).rev() {
-            let value = &values[n];
-            if value.move_to.is_none() {
+            if values[n].move_to.is_none() {
                 continue;
             }
-            let i = value.inst;
-            let at = outside_loops(value.common);
+            let at = outside_loops(values[n].common);
+            if blackwell_occ && !values[n].forced_by_user {
+                // Phase-local descriptor placement: refuse to hoist descriptor
+                // creation across >BLACKWELL_OCC_MAX_DIST instructions or
+                // intervening texture/sample ops when it would extend live ranges.
+                let stretches_too_far = values[n].occs.iter().any(|&(occ_b, occ_id)| {
+                    let mut spanned_insts = 0usize;
+                    let mut spanned_tex_ops = 0usize;
+                    for &inst_id in &self.blocks[occ_b].body {
+                        if inst_id == occ_id {
+                            break;
+                        }
+                        spanned_insts += 1;
+                        if self.is_texture_or_sample_op(inst_id) {
+                            spanned_tex_ops += 1;
+                        }
+                    }
+                    if occ_b != at {
+                        let mut cur = tree.idom[occ_b];
+                        while cur != at && cur < num_blocks {
+                            for &inst_id in &self.blocks[cur].body {
+                                spanned_insts += 1;
+                                if self.is_texture_or_sample_op(inst_id) {
+                                    spanned_tex_ops += 1;
+                                }
+                            }
+                            let next = tree.idom[cur];
+                            if next == cur {
+                                break;
+                            }
+                            cur = next;
+                        }
+                        // `place_descriptors` prepends to `prefix[at]`, so `at`'s
+                        // own body is also spanned when moving from a descendant.
+                        if cur == at {
+                            for &inst_id in &self.blocks[at].body {
+                                spanned_insts += 1;
+                                if self.is_texture_or_sample_op(inst_id) {
+                                    spanned_tex_ops += 1;
+                                }
+                            }
+                        }
+                    }
+                    spanned_tex_ops > 0 || spanned_insts > BLACKWELL_OCC_MAX_DIST
+                });
+                if stretches_too_far {
+                    values[n].move_to = None;
+                    continue;
+                }
+            }
+            let i = values[n].inst;
             values[n].move_to = Some(at);
             for_each_operand(&self.insts[i as usize].op, |v| {
                 if let V::Inst(i) = v {
                     let operand = &mut values[numbers[i as usize].expect("invariant operand")];
                     operand.common = tree.common(operand.common, at);
                     operand.move_to = Some(operand.common);
+                    operand.forced_by_user = true;
                 }
             });
         }
@@ -4530,6 +4639,9 @@ impl Module {
         let fixed_funcs = (passes & (FIXED | IDIOMS) != 0).then(|| self.fixed_funcs());
         let fixed = (passes & FIXED != 0).then_some(immutable_reads);
         let regions = (passes & DOM_LOADS != 0).then(|| self.memory_regions(&tree, &effects));
+        let blackwell_occ = blackwell_occupancy_enabled();
+        let dom_loop_headers =
+            (blackwell_occ && regions.is_some()).then(|| tree.innermost_loop_headers());
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut uniform = (passes & IDIOMS != 0).then(|| vec![false; self.insts.len()]);
         let mut changed = false;
@@ -4573,8 +4685,9 @@ impl Module {
         // (those of the blocks above it in the tree, and its own so far).
         let mut known = InstSet::default();
         let mut known_undo: Vec<(u64, u32)> = Vec::new();
-        let mut known_dom_loads: FxHashMap<Key, V> = FxHashMap::default();
-        let mut dom_loads_undo: Vec<Key> = Vec::new();
+        let mut known_dom_loads: FxHashMap<Key, (V, usize, usize)> = FxHashMap::default();
+        let mut dom_loads_undo: Vec<(Key, Option<(V, usize, usize)>)> = Vec::new();
+        let mut dom_inst_depth: usize = 0;
         // The reads of the block being walked since its last store.
         let mut read = InstSet::default();
         let mut facts = Facts::new(self.insts.len());
@@ -4582,18 +4695,29 @@ impl Module {
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(usize, usize, usize, usize, usize),
+            Leave(usize, usize, usize, usize, usize, usize),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(known_mark, dom_mark, bits_mark, cmp_mark, or_mark) => {
+                Step::Leave(
+                    known_mark,
+                    dom_mark,
+                    bits_mark,
+                    cmp_mark,
+                    or_mark,
+                    depth_mark,
+                ) => {
                     for (hash, idx) in known_undo.drain(known_mark..) {
                         known.remove(hash, idx);
                     }
-                    for k in dom_loads_undo.drain(dom_mark..) {
-                        known_dom_loads.remove(&k);
+                    for (k, prev) in dom_loads_undo.drain(dom_mark..).rev() {
+                        if let Some(v) = prev {
+                            known_dom_loads.insert(k, v);
+                        } else {
+                            known_dom_loads.remove(&k);
+                        }
                     }
                     for idx in facts.bits_undo.drain(bits_mark..) {
                         facts.bits[idx as usize] = 0;
@@ -4604,6 +4728,7 @@ impl Module {
                     for pair in facts.or_pairs_undo.drain(or_mark..) {
                         facts.or_pairs.remove(&pair);
                     }
+                    dom_inst_depth = depth_mark;
                     continue;
                 }
             };
@@ -4612,6 +4737,7 @@ impl Module {
             let bits_mark = facts.bits_undo.len();
             let cmp_mark = facts.compares_undo.len();
             let or_mark = facts.or_pairs_undo.len();
+            let depth_mark = dom_inst_depth;
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
             if passes & FACTS != 0
@@ -4752,13 +4878,24 @@ impl Module {
                     && class == Effect::Reads
                     && let Some(key) = self.raw_srv_key(i, region)
                 {
-                    if let Some(&first) = known_dom_loads.get(&key) {
+                    let can_reuse = known_dom_loads.get(&key).copied().filter(|&(_, def_b, def_depth)| {
+                        if !blackwell_occ {
+                            return true;
+                        }
+                        let same_loop = dom_loop_headers
+                            .as_ref()
+                            .is_none_or(|lh| lh[def_b] == lh[b]);
+                        let within_dist =
+                            dom_inst_depth.saturating_sub(def_depth) <= BLACKWELL_OCC_MAX_DIST;
+                        same_loop && within_dist
+                    });
+                    if let Some((first, _, _)) = can_reuse {
                         repl[i as usize] = Some(first);
                         changed = true;
                         continue;
                     }
-                    known_dom_loads.insert(key.clone(), V::Inst(i));
-                    dom_loads_undo.push(key);
+                    let prev = known_dom_loads.insert(key.clone(), (V::Inst(i), b, dom_inst_depth));
+                    dom_loads_undo.push((key, prev));
                 }
                 // Reads of memory, and wave operations (the same lanes run
                 // the whole block): the block's own earlier one.
@@ -4785,6 +4922,7 @@ impl Module {
                     region = self.blocks.len() + i as usize;
                     read.clear();
                 }
+                dom_inst_depth += 1;
                 kept.push(i);
             }
             self.blocks[b].body = kept;
@@ -4793,7 +4931,14 @@ impl Module {
                 let c = if has_bits { known_bit(&facts.bits, c) } else { c };
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(known_mark, dom_mark, bits_mark, cmp_mark, or_mark));
+            steps.push(Step::Leave(
+                known_mark,
+                dom_mark,
+                bits_mark,
+                cmp_mark,
+                or_mark,
+                depth_mark,
+            ));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }
@@ -6573,6 +6718,7 @@ impl Module {
     /// natural loops into their single unconditional preheader.
     fn hoist_loop_invariant(&mut self) -> bool {
         let licm_cap = vgpr_licm_cap();
+        let blackwell_occ = blackwell_occupancy_enabled();
         let n = self.blocks.len();
         if n == 0 {
             return false;
@@ -6600,6 +6746,7 @@ impl Module {
             }
         }
         let mut any_changed = false;
+        let mut total_hoisted_per_header: FxHashMap<usize, usize> = FxHashMap::default();
         // Innermost headers appear latest in reverse postorder; outer loops may
         // still inherit newly hoisted instructions, so iterate while progress holds.
         loop {
@@ -6641,19 +6788,21 @@ impl Module {
                     .copied()
                     .filter(|&b| in_loop[b])
                     .collect();
-                let large_loop = licm_cap
-                    && loop_blocks
-                        .iter()
-                        .map(|&b| self.blocks[b].body.len())
-                        .sum::<usize>()
-                        > 100;
+                let loop_insts: usize = loop_blocks
+                    .iter()
+                    .map(|&b| self.blocks[b].body.len())
+                    .sum();
+                let large_loop = licm_cap && loop_insts > 100;
+                let occ_large_loop =
+                    blackwell_occ && (loop_insts > 80 || self.insts.len() > 800);
+                let mut hoisted_count = *total_hoisted_per_header.get(&h).unwrap_or(&0);
                 let mut hoisted = Vec::new();
                 for &b in &loop_blocks {
                     let in_header = b == h;
                     let body = std::mem::take(&mut self.blocks[b].body);
                     let mut keep = Vec::with_capacity(body.len());
                     for id in body {
-                        let skip_cheap_alu = large_loop
+                        let skip_cheap_alu = (large_loop || occ_large_loop)
                             && matches!(
                                 &self.insts[id as usize].op,
                                 Op::Bin(
@@ -6667,8 +6816,16 @@ impl Module {
                                         | Bin::Xor,
                                     ..
                                 ) | Op::Cast(..)
-                            );
+                            )
+                            || (occ_large_loop
+                                && matches!(
+                                    &self.insts[id as usize].op,
+                                    Op::Cmp(..) | Op::Select(..) | Op::Extract(..)
+                                ));
+                        let over_budget =
+                            occ_large_loop && hoisted_count >= BLACKWELL_OCC_LICM_MAX_HOIST;
                         if !skip_cheap_alu
+                            && !over_budget
                             && self.is_hoistable_pure(&effects, id, in_header)
                             && self.operands_outside_loop(
                                 &def_block,
@@ -6678,6 +6835,7 @@ impl Module {
                         {
                             def_block[id as usize] = preheader;
                             hoisted.push(id);
+                            hoisted_count += 1;
                             round_changed = true;
                             any_changed = true;
                         } else {
@@ -6687,6 +6845,7 @@ impl Module {
                     self.blocks[b].body = keep;
                 }
                 if !hoisted.is_empty() {
+                    total_hoisted_per_header.insert(h, hoisted_count);
                     self.blocks[preheader].body.extend(hoisted);
                 }
             }
@@ -14939,5 +15098,293 @@ mod pr3145_tests {
         let mut s_uav = build(11, false);
         crate::emit::with_wave64_fast_forms(true, || s_uav.m.dedup_barriers());
         assert_eq!(count_barriers(&s_uav.m), 2);
+    }
+
+    fn with_blackwell_occupancy<R>(on: bool, f: impl FnOnce() -> R) -> R {
+        let prev = TEST_BLACKWELL_OCCUPANCY.replace(Some(on));
+        let out = f();
+        TEST_BLACKWELL_OCCUPANCY.set(prev);
+        out
+    }
+
+    #[test]
+    fn blackwell_occupancy_env_parsing_and_cache_key() {
+        assert!(parse_env_bool("1"));
+        assert!(parse_env_bool("true"));
+        assert!(parse_env_bool("TRUE"));
+        assert!(parse_env_bool("on"));
+        assert!(parse_env_bool("ON"));
+        assert!(!parse_env_bool("0"));
+        assert!(!parse_env_bool("false"));
+        assert!(!parse_env_bool(""));
+        assert!(
+            crate::SWITCHES.contains(&"VODKA_BLACKWELL_OCCUPANCY"),
+            "VODKA_BLACKWELL_OCCUPANCY must be in SWITCHES for shader cache isolation"
+        );
+        assert!(!with_blackwell_occupancy(false, blackwell_occupancy_enabled));
+        assert!(with_blackwell_occupancy(true, blackwell_occupancy_enabled));
+    }
+
+    #[test]
+    fn blackwell_occupancy_place_descriptors_phase_local() {
+        use crate::emit::shader::Shader;
+        let count_heap_handles = |m: &Module| -> usize {
+            m.blocks
+                .iter()
+                .flat_map(|b| b.body.iter())
+                .filter(|&&id| {
+                    matches!(
+                        &m.insts[id as usize].op,
+                        Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+                    )
+                })
+                .count()
+        };
+
+        let build = |filler_insts: usize, with_tex_op: bool| {
+            let mut s = Shader::new(false);
+            let e = s.entry;
+            let b1 = s.m.new_block();
+            let b2 = s.m.new_block();
+            let i32t = s.t.i32;
+            let f32t = s.t.f32;
+            let k0 = s.m.i32(0);
+            let k1 = s.m.i32(1);
+            let k0_i1 = s.m.bool(false);
+            let f0 = s.m.f32(0);
+            let undef_i = s.m.undef(i32t);
+            let undef_f = s.m.undef(f32t);
+            let m1 = s.m.i8(1);
+            let k4 = s.m.i32(4);
+            let tid = s.op(e, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+            let cond = s.m.cmp(e, pred::EQ, tid, k0);
+            let tex_h = if with_tex_op {
+                Some(s.op(
+                    e,
+                    "createHandleFromHeap",
+                    Attr::ReadNone,
+                    s.t.handle,
+                    218,
+                    &[k1, k0_i1, k0_i1],
+                ))
+            } else {
+                None
+            };
+            s.m.terminate(e, Term::CondBr(cond, b1, b2));
+
+            for &blk in &[b1, b2] {
+                let mut acc = tid;
+                for _ in 0..filler_insts {
+                    acc = s.m.bin(blk, Bin::Add, acc, k1);
+                }
+                if let Some(th) = tex_h {
+                    let _ = s.op(
+                        blk,
+                        "sample.f32",
+                        Attr::ReadOnly,
+                        s.t.res_ret,
+                        60,
+                        &[th, th, f0, f0, undef_f, undef_f, undef_i, undef_i, undef_i, undef_f],
+                    );
+                }
+                let h = s.op(
+                    blk,
+                    "createHandleFromHeap",
+                    Attr::ReadNone,
+                    s.t.handle,
+                    218,
+                    &[k0, k0_i1, k0_i1],
+                );
+                let _ = s.op(
+                    blk,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    s.t.res_ret,
+                    139,
+                    &[h, acc, undef_i, m1, k4],
+                );
+                s.m.terminate(blk, Term::Ret);
+            }
+            s
+        };
+
+        // Long distance (>32 insts): OFF hoists to entry (1 handle); ON stays phase-local (2 handles).
+        let mut s_off = build(35, false);
+        with_blackwell_occupancy(false, || s_off.m.place_descriptors());
+        assert_eq!(count_heap_handles(&s_off.m), 1);
+
+        let mut s_on = build(35, false);
+        with_blackwell_occupancy(true, || s_on.m.place_descriptors());
+        assert_eq!(count_heap_handles(&s_on.m), 2);
+
+        // Intervening texture/sample op: OFF hoists (1 + 1 tex handle = 2); ON refuses (2 + 1 tex handle = 3).
+        let mut s_tex_off = build(2, true);
+        with_blackwell_occupancy(false, || s_tex_off.m.place_descriptors());
+        assert_eq!(count_heap_handles(&s_tex_off.m), 2);
+
+        let mut s_tex_on = build(2, true);
+        with_blackwell_occupancy(true, || s_tex_on.m.place_descriptors());
+        assert_eq!(count_heap_handles(&s_tex_on.m), 3);
+
+        // Short distance (<=32 insts, no texture op): ON still hoists (1 handle).
+        let mut s_short_on = build(4, false);
+        with_blackwell_occupancy(true, || s_short_on.m.place_descriptors());
+        assert_eq!(count_heap_handles(&s_short_on.m), 1);
+    }
+
+    #[test]
+    fn blackwell_occupancy_dom_loads_loop_and_distance_bounded() {
+        use crate::emit::shader::Shader;
+        let count_raw_loads = |m: &Module| -> usize {
+            m.blocks
+                .iter()
+                .flat_map(|b| b.body.iter())
+                .filter(|&&id| {
+                    matches!(
+                        &m.insts[id as usize].op,
+                        Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.rawBufferLoad.f32"
+                    )
+                })
+                .count()
+        };
+
+        // Case 1: Dominating raw SRV load inside a loop header, identical load
+        // in the loop exit block (same memory region, but crosses loop boundary).
+        let build_loop = || {
+            let mut s = Shader::new(false);
+            s.lds_dwords = 4;
+            let e = s.entry;
+            let header = s.m.new_block();
+            let exit = s.m.new_block();
+            let i32t = s.t.i32;
+            let k0 = s.m.i32(0);
+            let k1 = s.m.i32(1);
+            let k4 = s.m.i32(4);
+            let k0_i1 = s.m.bool(false);
+            let undef = s.m.undef(i32t);
+            let m1 = s.m.i8(1);
+            let raw_h = s.op(
+                e,
+                "createHandleFromHeap",
+                Attr::ReadNone,
+                s.t.handle,
+                218,
+                &[k0, k0_i1, k0_i1],
+            );
+            let h = s.annotate(e, raw_h, 11, 0);
+            s.m.terminate(e, Term::Br(header));
+
+            let iv = s.m.phi(header, i32t);
+            let ld1 = s.op(
+                header,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h, k0, undef, m1, k4],
+            );
+            let v1 = s.m.extract(header, ld1, 0);
+            let next_iv = s.m.bin(header, Bin::Add, iv, k1);
+            let cond = s.m.cmp(header, pred::IULT, next_iv, k4);
+            s.m.terminate(header, Term::CondBr(cond, header, exit));
+            if let V::Inst(phi_id) = iv {
+                s.m.insts[phi_id as usize].op = Op::Phi(vec![(k0, e), (next_iv, header)]);
+            }
+
+            let ld2 = s.op(
+                exit,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h, k0, undef, m1, k4],
+            );
+            let v2 = s.m.extract(exit, ld2, 0);
+            let sum = s.m.bin(exit, Bin::Add, v1, v2);
+            let sum_i = s.m.cast(exit, Cast::Bitcast, sum, i32t);
+            let lds = s.lds();
+            let ptr = s.m.element(exit, lds, k0);
+            s.m.store(exit, ptr, sum_i);
+            s.m.terminate(exit, Term::Ret);
+            s
+        };
+
+        let mut s_loop_off = build_loop();
+        with_blackwell_occupancy(false, || s_loop_off.m.optimise(FOLD | DOM_LOADS));
+        assert_eq!(count_raw_loads(&s_loop_off.m), 1);
+
+        let mut s_loop_on = build_loop();
+        with_blackwell_occupancy(true, || s_loop_on.m.optimise(FOLD | DOM_LOADS));
+        assert_eq!(count_raw_loads(&s_loop_on.m), 2);
+
+        // Case 2: Dominating raw SRV load in entry, followed by `filler_insts`, then dominated block.
+        let build_dist = |filler_insts: usize| {
+            let mut s = Shader::new(false);
+            s.lds_dwords = 4;
+            let e = s.entry;
+            let b1 = s.m.new_block();
+            let i32t = s.t.i32;
+            let k0 = s.m.i32(0);
+            let k1 = s.m.i32(1);
+            let k4 = s.m.i32(4);
+            let k0_i1 = s.m.bool(false);
+            let undef = s.m.undef(i32t);
+            let m1 = s.m.i8(1);
+            let raw_h = s.op(
+                e,
+                "createHandleFromHeap",
+                Attr::ReadNone,
+                s.t.handle,
+                218,
+                &[k0, k0_i1, k0_i1],
+            );
+            let h = s.annotate(e, raw_h, 11, 0);
+            let ld1 = s.op(
+                e,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h, k0, undef, m1, k4],
+            );
+            let v1 = s.m.extract(e, ld1, 0);
+            let mut acc = s.op(e, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+            for _ in 0..filler_insts {
+                acc = s.m.bin(e, Bin::Add, acc, k1);
+            }
+            s.m.terminate(e, Term::Br(b1));
+
+            let ld2 = s.op(
+                b1,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h, k0, undef, m1, k4],
+            );
+            let v2 = s.m.extract(b1, ld2, 0);
+            let sum = s.m.bin(b1, Bin::Add, v1, v2);
+            let sum_i = s.m.cast(b1, Cast::Bitcast, sum, i32t);
+            let out = s.m.bin(b1, Bin::Add, sum_i, acc);
+            let lds = s.lds();
+            let ptr = s.m.element(b1, lds, k0);
+            s.m.store(b1, ptr, out);
+            s.m.terminate(b1, Term::Ret);
+            s
+        };
+
+        // >32 intervening insts: OFF reuses (1 load); ON does not reuse (2 loads).
+        let mut s_far_off = build_dist(35);
+        with_blackwell_occupancy(false, || s_far_off.m.optimise(FOLD | DOM_LOADS));
+        assert_eq!(count_raw_loads(&s_far_off.m), 1);
+
+        let mut s_far_on = build_dist(35);
+        with_blackwell_occupancy(true, || s_far_on.m.optimise(FOLD | DOM_LOADS));
+        assert_eq!(count_raw_loads(&s_far_on.m), 2);
+
+        // Nearby (<=32 insts, same loop): ON still reuses (1 load).
+        let mut s_near_on = build_dist(4);
+        with_blackwell_occupancy(true, || s_near_on.m.optimise(FOLD | DOM_LOADS));
+        assert_eq!(count_raw_loads(&s_near_on.m), 1);
     }
 }
