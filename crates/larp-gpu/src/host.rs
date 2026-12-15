@@ -214,12 +214,65 @@ thread_local! {
     static TARGET_VIEWS: std::cell::RefCell<Option<TargetViews>> = const { std::cell::RefCell::new(None) };
 }
 
+struct RtBuildQueue {
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    // Assigned under Host::submitted.
+    value: std::sync::atomic::AtomicU64,
+}
+
+type RtBuilds = FastMap<usize, ID3D12CommandList>;
+
+fn rtas_handoff<E>(
+    prefix: impl FnOnce() -> Result<u64, E>,
+    build: impl FnOnce(u64) -> Result<u64, E>,
+    resume: impl FnOnce(u64) -> Result<(), E>,
+) -> Result<(), E> {
+    resume(build(prefix()?)?)
+}
+
+#[test]
+fn rtas_handoff_orders_inputs_build_and_consumers() {
+    let steps = std::cell::RefCell::new(Vec::new());
+    let result: Result<(), ()> = rtas_handoff(
+        || {
+            steps.borrow_mut().push("inputs");
+            Ok(17)
+        },
+        |inputs| {
+            assert_eq!(inputs, 17);
+            steps.borrow_mut().push("build");
+            Ok(9)
+        },
+        |built| {
+            assert_eq!(built, 9);
+            steps.borrow_mut().push("consumers");
+            Ok(())
+        },
+    );
+    assert_eq!(result, Ok(()));
+    assert_eq!(steps.into_inner(), ["inputs", "build", "consumers"]);
+}
+
+#[test]
+fn rtas_handoff_stops_after_a_failed_signal() {
+    assert_eq!(
+        rtas_handoff(|| Err("input signal"), |_| panic!("build released"), |_| panic!("consumer released")),
+        Err("input signal"),
+    );
+    assert_eq!(
+        rtas_handoff(|| Ok(1), |_| Err("build signal"), |_| panic!("consumer released")),
+        Err("build signal"),
+    );
+}
+
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     queues: [ID3D12CommandQueue; 2],
     /// Each queue's fence, signalled behind what goes to it.
     fences: [ID3D12Fence; 2],
+    rtas: Option<RtBuildQueue>,
     /// The last value signalled on each queue's fence, behind the
     /// submission lock.
     submitted: Mutex<[u64; 2]>,
@@ -2474,6 +2527,27 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         } else {
             None
         };
+        let rtas = if crate::rt::async_builds() {
+            let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                ..Default::default()
+            });
+            match queue.and_then(|queue| {
+                Ok(RtBuildQueue {
+                    queue,
+                    fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                    value: std::sync::atomic::AtomicU64::new(0),
+                })
+            }) {
+                Ok(lane) => Some(lane),
+                Err(error) => {
+                    tracing::warn!(%error, "RTAS compute queue creation failed, keeping inline builds");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
@@ -2518,6 +2592,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             device,
             queues: [queue, compute],
             fences: [fence, compute_fence],
+            rtas,
             submitted: Mutex::new([0; 2]),
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             waited: Mutex::new([0; 2]),
@@ -2646,6 +2721,7 @@ pub(crate) struct HostList {
     pub(crate) compute: bool,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
+    rtas_build: Mutex<Option<Box<HostList>>>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
     /// its address falls on, 0 for none: [`HostList::hold_copy`] of one of
     /// them returns with no lock. Written with `deferred` locked, and
@@ -8395,6 +8471,7 @@ impl Host {
                 list7,
                 compute: is_compute,
                 deferred: Mutex::default(),
+                rtas_build: Mutex::default(),
                 held_lately: Default::default(),
                 used_lately_copy: Default::default(),
                 used_lately_wanted: Default::default(),
@@ -11336,6 +11413,66 @@ impl Host {
         Ok(value)
     }
 
+    pub(crate) fn has_rtas_queue(&self) -> bool {
+        self.rtas.is_some()
+    }
+
+    fn execute_with_rtas(
+        &self,
+        submitted: &mut [u64; 2],
+        queue: usize,
+        lists: &[Option<ID3D12CommandList>],
+        builds: &RtBuilds,
+    ) -> windows::core::Result<()> {
+        let execute = |lists: &[Option<ID3D12CommandList>]| {
+            if !lists.is_empty() {
+                crate::cardzones::sending(self, queue);
+                // SAFETY: closed lists of the destination queue's type.
+                unsafe { crate::residency::execute(&self.queues[queue], lists) };
+            }
+        };
+        let mut start = 0;
+        if let Some(lane) = &self.rtas
+            && !builds.is_empty()
+        {
+            for (i, list) in lists.iter().enumerate() {
+                let Some(build) = list.as_ref().and_then(|list| builds.get(&(list.as_raw() as usize))) else { continue };
+                let other = crate::queues::other(queue);
+                rtas_handoff(
+                    || {
+                        // Upload and copy waits already guard the prefix.
+                        execute(&lists[start..=i]);
+                        // The build must also follow prior traversals on the other queue.
+                        self.order(queue, submitted[other], crate::queues::WHY_SETUP);
+                        self.signal(submitted, queue)
+                    },
+                    |inputs| {
+                        let value = lane.value.fetch_add(1, Ordering::Relaxed) + 1;
+                        // SAFETY: the input signal is queued. The flight owns
+                        // the closed compute list and all its resources.
+                        unsafe {
+                            lane.queue.Wait(&self.fences[queue], inputs)?;
+                            crate::residency::execute(&lane.queue, &[Some(build.clone())]);
+                            lane.queue.Signal(&lane.fence, value)?;
+                        }
+                        Ok::<_, windows::core::Error>(value)
+                    },
+                    |value| {
+                        // SAFETY: the compute signal is queued. Either title
+                        // queue can read structures via descriptors.
+                        unsafe {
+                            self.queues[queue].Wait(&lane.fence, value)?;
+                            self.queues[other].Wait(&lane.fence, value)
+                        }
+                    },
+                )?;
+                start = i + 1;
+            }
+        }
+        execute(&lists[start..]);
+        Ok(())
+    }
+
     /// Sends a submission's `lists` to host queue `queue` and signals its
     /// fence behind them: the value. Counted as sent beside the other
     /// queue's work where that queue has work the card may still run that
@@ -11345,14 +11482,9 @@ impl Host {
         submitted: &mut [u64; 2],
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
+        builds: &RtBuilds,
     ) -> windows::core::Result<u64> {
-        // (None where every list of the submission was left out: then only
-        // the signal is sent.)
-        if !lists.is_empty() {
-            crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            unsafe { crate::residency::execute(&self.queues[queue], lists) };
-        }
+        self.execute_with_rtas(submitted, queue, lists, builds)?;
         #[cfg(feature = "diagnostics")]
         {
             let other = crate::queues::other(queue);
@@ -11380,6 +11512,7 @@ impl Host {
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
+        builds: &RtBuilds,
     ) -> windows::core::Result<(Vec<u64>, u64)> {
         let actions = plan_group_actions(ends);
         let mut marks = Vec::with_capacity(ends.len());
@@ -11387,9 +11520,7 @@ impl Host {
         for action in actions {
             match action {
                 GroupAction::ExecuteAndSignal(a, b) => {
-                    crate::cardzones::sending(self, queue);
-                    // SAFETY: closed lists and our queue.
-                    unsafe { crate::residency::execute(&self.queues[queue], &lists[a..b]) };
+                    self.execute_with_rtas(submitted, queue, &lists[a..b], builds)?;
                     marks.push(self.signal(submitted, queue)?);
                     crate::queues::marked(queue);
                     start = b;
@@ -11404,7 +11535,7 @@ impl Host {
                 }
             }
         }
-        let last = self.send_lists(submitted, queue, &lists[start..])?;
+        let last = self.send_lists(submitted, queue, &lists[start..], builds)?;
         Ok((marks, last))
     }
 
@@ -12203,6 +12334,7 @@ impl Host {
             }
             Some(waits)
         });
+        let mut rtas_builds = RtBuilds::default();
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
@@ -12275,7 +12407,13 @@ impl Host {
                 // leave are the textures' from here.
                 list.layouts_submitted();
                 self.twins_submitted(list);
-                lists.push(Some((*list.list).clone()));
+                let native = (*list.list).clone();
+                if self.rtas.is_some()
+                    && let Some(build) = list.rtas_build.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                {
+                    rtas_builds.insert(native.as_raw() as usize, (*build.list).clone());
+                }
+                lists.push(Some(native));
             }
             if send_title_list && can_append_prelude(unique && fold_barriers, write_mark, separate) && list.pending_close() {
                 title_tail = Some(*list);
@@ -12542,9 +12680,11 @@ impl Host {
                 // skipped all copy-queue drains for `this_submission`.
                 if !fast_present {
                     self.behind_copies(queue);
-                    self.behind_bulk_copies(queue, touch.as_ref());
+                    // RTAS descriptors can name input GPU addresses indirectly.
+                    let copy_touch = if rtas_builds.is_empty() { touch.as_ref() } else { None };
+                    self.behind_bulk_copies(queue, copy_touch);
                 }
-                self.send_groups(&mut submitted, queue, &lists, &ends)
+                self.send_groups(&mut submitted, queue, &lists, &ends, &rtas_builds)
             });
             if let Some(ref mut cut_executed) = cut_executed {
                 cut_executed.fire();
@@ -12649,7 +12789,7 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
+                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group, &rtas_builds).and_then(|value| {
                     self.card_sent(crate::queues::GRAPHICS);
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
                 });
@@ -13383,6 +13523,9 @@ impl HostList {
     /// What the list kept for its last recording goes. Only after the
     /// list's last submission finished.
     fn clear(&self) {
+        if crate::rt::async_builds() {
+            self.rtas_build.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
         self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
@@ -13476,6 +13619,11 @@ impl HostList {
     #[inline(always)]
     pub(crate) fn note_gpu_work(&self) {
         self.note_gpu_commands(|| false);
+    }
+
+    /// Keeps the compute list and allocator alive until the prefix's flight retires.
+    pub(crate) fn set_rtas_build(&self, build: HostList) {
+        *self.rtas_build.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(build));
     }
 
     /// Queues an enhanced barrier batch on this open list so back-to-back

@@ -278,7 +278,15 @@ pub(crate) fn with_recording<R>(
     this: This,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) -> R,
 ) -> Option<R> {
-    // A title list written down (its table is not one of the two below): the list of ours.
+    with_external_recording(this, |list| {
+        let host = list.host.as_ref()?;
+        host.note_gpu_work();
+        host.bump_indirect_epoch();
+        Some(f(host, &mut list.state))
+    })
+}
+
+fn with_external_recording<R>(this: This, f: impl FnOnce(&mut Recorded) -> Option<R>) -> Option<R> {
     let this = if this.is_null() { this } else { thin::for_external(this) };
     if this.is_null() {
         return None;
@@ -290,11 +298,45 @@ pub(crate) fn with_recording<R>(
         return None;
     }
     // SAFETY: one of our lists, by its table; exclusively recorded on this thread.
-    let list = unsafe { recording(this) };
-    let host = list.host.as_ref()?;
-    host.note_gpu_work();
-    host.bump_indirect_epoch();
-    Some(f(host, &mut list.state))
+    f(unsafe { recording(this) })
+}
+
+pub(crate) struct RtSplit {
+    pub(crate) build: crate::host::HostList,
+    pub(crate) resume: crate::host::HostList,
+    pub(crate) used: bool,
+}
+
+pub(crate) fn with_rt_recording(
+    this: This,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State, &mut Option<RtSplit>),
+) -> Option<()> {
+    if !crate::rt::async_builds() || !crate::host::host().is_some_and(|host| host.has_rtas_queue()) {
+        return with_recording(this, |host, state| f(host, state, &mut None));
+    }
+    with_external_recording(this, |list| {
+        let current = list.host.as_ref()?;
+        current.note_gpu_work();
+        current.bump_indirect_epoch();
+        let mut split = fresh_list(current.compute).zip(fresh_list(true)).map(|(resume, build)| RtSplit {
+            resume,
+            build,
+            used: false,
+        });
+        f(current, &mut list.state, &mut split);
+        if let Some(RtSplit { build, resume, used: true }) = split {
+            list.state.flush_kept(current);
+            let open = crate::query::hand_over(current);
+            build.close();
+            current.set_rtas_build(build);
+            current.close();
+            list.state.replay(&resume);
+            crate::query::take_over(&resume, open);
+            let host = list.host.replace(HostLease::new(resume)).expect("validated RT recording");
+            list.earlier.push(Part { waits: std::mem::take(&mut list.gate), host });
+        }
+        Some(())
+    })
 }
 
 /// The host side of a submitted list, taken from it: a queue that waits
