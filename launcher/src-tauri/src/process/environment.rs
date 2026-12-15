@@ -141,6 +141,8 @@ const TURBO_PRESET_ENV: &[(&str, &str)] = &[
     ("VODKA_SENDPREP_SPLIT_READBACK", "1"),
     ("VODKA_HEAP_DIRECT_V2", "1"),
     ("VODKA_SHADOW_PS_STRIP", "1"),
+    ("VODKA_THIN_STREAM_SUBMIT", "1"),
+    ("VODKA_THIN_BACKLOG_PRIO", "1"),
 ];
 
 fn apply_turbo_preset(child: &mut Command, has_user_env: impl Fn(&str) -> bool) {

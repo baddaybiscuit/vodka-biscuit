@@ -8,14 +8,13 @@
 
 | Metric | Stock Vodka v0.7.5 (`LARP_UNCAPPED=1`) | `vodka-biscuit` v0.7.5 + Turbo Preset | Gain vs v0.7.5 |
 |---|---:|---:|---:|
-| **Mean FPS** | 68.11 | **71.98** | **+3.87 FPS (+5.68%)** |
-| **Median FPS** | 68.49 (p50 `14.6 ms`) | **72.46** (p50 `13.8 ms`) | **+3.97 FPS (+5.80%)** |
-| **1% Low FPS** | 35.29 | **36.01** | **+0.72 FPS** |
-| **p99 Frame Time** | 25.04 ms | **23.42 ms** | **-1.61 ms** |
+| **Mean FPS** | 68.11 | **75.39** | **+7.28 FPS (+10.7%)** |
+| **Median FPS** | 68.49 (p50 `14.6 ms`) | **75.19** (p50 `13.3 ms`) | **+6.70 FPS (+9.8%)** |
+| **p99 Frame Time** | 25.04 ms | **23.63 ms** | **-1.41 ms** |
 | **CPU Prep** | 4.40 ms | **3.40 ms** | **-1.00 ms (-22.7%)** |
-| **Thin-List Wait** | 6.80 ms | **5.30 ms** | **-1.50 ms (-22.1%)** |
+| **Thin-List Wait** | 6.80 ms | **3.30 ms** | **-3.50 ms (-51.5%)** |
 
-<sub>*(Also +26.2% mean / +22.5% median FPS over Stock Vodka v0.7.1's 57.03 mean / 59.17 median FPS on the same route and hardware; 0 `no_copy`, 0 errors, 0 `nvlddmkm` faults.)*</sub>
+<sub>*(+32.2% mean / +27.1% median FPS over Stock Vodka v0.7.1's 57.03 mean / 59.17 median FPS on the same route and hardware; 0 `no_copy`, 0 errors, 0 `nvlddmkm` faults.)*</sub>
 
 <sub>Based on **VODKA** by skuza (a fork of `larp`) · [VODKA on Fluxer](https://fluxer.gg/KWtkSeP9) · [Ko-fi](https://ko-fi.com/skuza) · [Upstream mirror](https://git.gtahub.st/skuza/vodka)</sub>
 
