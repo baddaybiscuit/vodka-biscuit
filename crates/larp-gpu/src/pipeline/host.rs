@@ -566,6 +566,93 @@ fn zero_gs_rect_eligible(vs_hash: &str, vs_replaced: bool, vs_dxil: &[u8], ps_dx
     true
 }
 
+/// Parses `VODKA_SHADOW_PS_STRIP` (default off).
+fn parse_shadow_ps_strip(val: Option<&str>) -> bool {
+    matches!(
+        val.map(str::trim),
+        Some(v)
+            if v == "1"
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("yes")
+    )
+}
+
+/// Opt-in (`VODKA_SHADOW_PS_STRIP=1`, default off): strip provably
+/// side-effect-free pixel shaders from depth-only graphics/mesh pipelines
+/// (`NumRenderTargets == 0` and `DSVFormat != UNKNOWN`) so the GPU runs
+/// pure hardware depth-only rasterization at 2x pixel rate.
+fn shadow_ps_strip_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_shadow_ps_strip(std::env::var("VODKA_SHADOW_PS_STRIP").ok().as_deref());
+        if on {
+            tracing::info!("host pipeline: depth-only shadow PS stripping enabled (VODKA_SHADOW_PS_STRIP=1)");
+        }
+        on
+    })
+}
+
+/// Conservative DXIL/DXBC container check for depth-only pixel shader stripping.
+/// Rejects any container that fails to parse, exports any non-`SV_Target` system
+/// value (`SV_Depth*`, `SV_Coverage`, `SV_StencilRef`, etc.), sets `PSV0`
+/// `DepthOutput`, or sets `SFI0` UAV/ROV/stencil-ref/inner-coverage feature bits.
+fn dxil_ps_depth_only_safe(ps_dxil: &[u8]) -> bool {
+    let Ok(ps) = larp_shader::Container::parse(ps_dxil) else {
+        return false;
+    };
+    if let Some(osg) = ps.part(larp_shader::FourCC::OSG1) {
+        let Some(outputs) = parse_dxbc_sig(osg.data) else {
+            return false;
+        };
+        if outputs.iter().any(|e| e.sys_val != 0) {
+            return false;
+        }
+    }
+    if let Some(psv) = ps.part(larp_shader::FourCC::PSV0) {
+        let Some(&depth_output) = psv.data.get(4) else {
+            return false;
+        };
+        if depth_output != 0 {
+            return false;
+        }
+    }
+    // D3D_SHADER_REQUIRES_STENCIL_REF (0x200), INNER_COVERAGE (0x400),
+    // ROVS (0x1000), 64_UAVS (0x8000), UAVS_AT_EVERY_STAGE (0x10000).
+    const FORBIDDEN_SFI0: u32 = 0x0000_0200 | 0x0000_0400 | 0x0000_1000 | 0x0000_8000 | 0x0001_0000;
+    if let Some(sfi) = ps.part(larp_shader::FourCC::SFI0) {
+        let Some(flags) = sfi.data.get(0..4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes) else {
+            return false;
+        };
+        if flags & FORBIDDEN_SFI0 != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Conservative eligibility check for stripping the pixel shader from a
+/// depth-only graphics or mesh pipeline (`VODKA_SHADOW_PS_STRIP=1`).
+fn shadow_ps_strip_eligible(g: &GraphicsState, quad: bool, ps_translated: &Translated, ps_dxil: &[u8]) -> bool {
+    if quad
+        || g.targets.NumRenderTargets != 0
+        || g.depth_format == DXGI_FORMAT_UNKNOWN
+        || g.blend.AlphaToCoverageEnable.as_bool()
+    {
+        return false;
+    }
+    if ps_translated.replaced
+        || ps_translated.stores
+        || ps_translated.stores_by_address
+        || ps_translated.stores_images
+        || !ps_translated.host.root_uavs.is_empty()
+        || !ps_translated.ps_depth_only_safe
+    {
+        return false;
+    }
+    dxil_ps_depth_only_safe(ps_dxil)
+}
+
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
@@ -904,7 +991,7 @@ impl HostPipeline {
             _ => None,
         };
         // Each stage, and whether it runs its program's quad mask variant.
-        let stages = if let Some(cs) = compute {
+        let mut stages = if let Some(cs) = compute {
             vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false)]
         } else {
             let first = match (mesh, find("vertex")) {
@@ -934,13 +1021,32 @@ impl HostPipeline {
         for &(s, _, quad) in &stages {
             translation(s, quad, fallback)?;
         }
-        let dxils: Vec<Option<Arc<[u8]>>> = stages.iter().map(|&(s, _, quad)| s.dxil_bytes(quad, fallback)).collect();
+        let mut dxils: Vec<Option<Arc<[u8]>>> =
+            stages.iter().map(|&(s, _, quad)| s.dxil_bytes(quad, fallback)).collect();
         if dxils.iter().any(Option::is_none) {
             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
             return None;
         }
         if compute.is_none() && g.is_none() {
             return refuse("graphics state not kept (plain description)", shaders);
+        }
+        if shadow_ps_strip_enabled()
+            && compute.is_none()
+            && quad_stage.is_none()
+            && stages.len() == 2
+            && stages[1].1 == D3D12_SHADER_VISIBILITY_PIXEL
+            && let Some(g) = g
+            && let Some(ps_t) = translation(stages[1].0, stages[1].2, fallback)
+            && let Some(ps_dxil) = dxils[1].as_deref()
+            && shadow_ps_strip_eligible(g, quad, ps_t, ps_dxil)
+        {
+            stages.pop();
+            dxils.pop();
+            tracing::debug!(
+                ?shaders,
+                mesh = mesh.is_some(),
+                "host pipeline: stripped depth-only shadow PS (VODKA_SHADOW_PS_STRIP=1)"
+            );
         }
         let host = host()?;
         let any_stage_stores = stages.iter().any(|&(s, _, quad)| translation(s, quad, fallback).is_none_or(|t| t.stores));
@@ -2400,5 +2506,107 @@ mod tests {
         let after_null_layout = state.describe().to_owned();
         assert_ne!(after_null_layout, after_unknown);
         assert_eq!(after_null_layout, state.describe_legacy());
+    }
+
+    #[test]
+    fn parse_shadow_ps_strip_env_values() {
+        assert!(!parse_shadow_ps_strip(None));
+        assert!(!parse_shadow_ps_strip(Some("")));
+        assert!(!parse_shadow_ps_strip(Some("0")));
+        assert!(!parse_shadow_ps_strip(Some("false")));
+        assert!(!parse_shadow_ps_strip(Some("off")));
+        assert!(parse_shadow_ps_strip(Some("1")));
+        assert!(parse_shadow_ps_strip(Some(" 1 ")));
+        assert!(parse_shadow_ps_strip(Some("true")));
+        assert!(parse_shadow_ps_strip(Some("TRUE")));
+        assert!(parse_shadow_ps_strip(Some("on")));
+        assert!(parse_shadow_ps_strip(Some("yes")));
+    }
+
+    #[test]
+    fn shadow_ps_strip_eligibility_is_conservative() {
+        let mut depth_only = GraphicsState::default();
+        depth_only.targets.NumRenderTargets = 0;
+        depth_only.depth_format = DXGI_FORMAT_D32_FLOAT;
+
+        let ps_clean = dxbc_container(&[
+            (*b"ISG1", sig_part(&[(b"SV_Position", 0, 1, 0xf, 0xf)])),
+            (*b"OSG1", sig_part(&[])),
+            (*b"PSV0", vec![24, 0, 0, 0, 0, 0, 0, 0]),
+            (*b"SFI0", 0u64.to_le_bytes().to_vec()),
+        ]);
+        let ps_sv_depth = dxbc_container(&[
+            (*b"OSG1", sig_part(&[(b"SV_Depth", 0, 15, 1, 1)])),
+        ]);
+        let ps_sv_coverage = dxbc_container(&[
+            (*b"OSG1", sig_part(&[(b"SV_Coverage", 0, 14, 1, 1)])),
+        ]);
+        let ps_sv_stencil = dxbc_container(&[
+            (*b"OSG1", sig_part(&[(b"SV_StencilRef", 0, 19, 1, 1)])),
+        ]);
+        let ps_psv_depth_out = dxbc_container(&[
+            (*b"PSV0", vec![24, 0, 0, 0, 1, 0, 0, 0]),
+        ]);
+        let ps_sfi_uav = dxbc_container(&[
+            (*b"SFI0", 0x0001_0000u64.to_le_bytes().to_vec()),
+        ]);
+
+        let make_translated = |ps_depth_only_safe: bool| {
+            let mut t = super::super::test_translated(false);
+            t.ps_depth_only_safe = ps_depth_only_safe;
+            t
+        };
+
+        // Pure depth-only PS is eligible.
+        let clean_t = make_translated(true);
+        assert!(shadow_ps_strip_eligible(&depth_only, false, &clean_t, &ps_clean));
+
+        // Reject if RTVs are bound, DSV is unknown, alpha-to-coverage is on, or quad variant.
+        let mut with_rtv = GraphicsState::default();
+        with_rtv.targets.NumRenderTargets = 1;
+        with_rtv.depth_format = DXGI_FORMAT_D32_FLOAT;
+        assert!(!shadow_ps_strip_eligible(&with_rtv, false, &clean_t, &ps_clean));
+
+        let mut no_dsv = GraphicsState::default();
+        no_dsv.targets.NumRenderTargets = 0;
+        no_dsv.depth_format = DXGI_FORMAT_UNKNOWN;
+        assert!(!shadow_ps_strip_eligible(&no_dsv, false, &clean_t, &ps_clean));
+
+        let mut a2c = GraphicsState::default();
+        a2c.targets.NumRenderTargets = 0;
+        a2c.depth_format = DXGI_FORMAT_D32_FLOAT;
+        a2c.blend.AlphaToCoverageEnable = true.into();
+        assert!(!shadow_ps_strip_eligible(&a2c, false, &clean_t, &ps_clean));
+
+        assert!(!shadow_ps_strip_eligible(&depth_only, true, &clean_t, &ps_clean));
+
+        // Reject if DB_SHADER_CONTROL indicated discard/kill/depth export (ps_depth_only_safe=false).
+        let unsafe_t = make_translated(false);
+        assert!(!shadow_ps_strip_eligible(&depth_only, false, &unsafe_t, &ps_clean));
+
+        // Reject if PS stores to buffers/images/addresses, has root UAVs, or is replaced.
+        let mut store_t = make_translated(true);
+        store_t.stores = true;
+        assert!(!shadow_ps_strip_eligible(&depth_only, false, &store_t, &ps_clean));
+
+        let mut img_t = make_translated(true);
+        img_t.stores_images = true;
+        assert!(!shadow_ps_strip_eligible(&depth_only, false, &img_t, &ps_clean));
+
+        let mut uav_t = make_translated(true);
+        uav_t.host.root_uavs.push(0);
+        assert!(!shadow_ps_strip_eligible(&depth_only, false, &uav_t, &ps_clean));
+
+        let mut replaced_t = make_translated(true);
+        replaced_t.replaced = true;
+        assert!(!shadow_ps_strip_eligible(&depth_only, false, &replaced_t, &ps_clean));
+
+        // Reject DXIL with SV_Depth, SV_Coverage, SV_StencilRef, PSV0 DepthOutput, SFI0 UAVs, or malformed bytes.
+        assert!(!shadow_ps_strip_eligible(&depth_only, false, &clean_t, &ps_sv_depth));
+        assert!(!shadow_ps_strip_eligible(&depth_only, false, &clean_t, &ps_sv_coverage));
+        assert!(!shadow_ps_strip_eligible(&depth_only, false, &clean_t, &ps_sv_stencil));
+        assert!(!shadow_ps_strip_eligible(&depth_only, false, &clean_t, &ps_psv_depth_out));
+        assert!(!shadow_ps_strip_eligible(&depth_only, false, &clean_t, &ps_sfi_uav));
+        assert!(!shadow_ps_strip_eligible(&depth_only, false, &clean_t, b"not-dxbc"));
     }
 }

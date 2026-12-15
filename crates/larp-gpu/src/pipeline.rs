@@ -212,6 +212,10 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// For pixel shaders, whether the console `NativeProgram`'s `DB_SHADER_CONTROL`
+    /// proves no depth/stencil/coverage export or `KILL_ENABLE` (discard/clip).
+    /// Fails closed (`false`) when unknown, replaced, or non-PS.
+    pub(crate) ps_depth_only_safe: bool,
     /// Host DXIL bytecode; shed after warmup ([`shed_dxil`]) and reloaded from the on-disk shader cache on demand.
     dxil: Mutex<Option<Arc<[u8]>>>,
     plan: OnceLock<Arc<host::Plan>>,
@@ -606,6 +610,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
+        ps_depth_only_safe: false,
         dxil: Mutex::new(Some(dxil)),
         plan: OnceLock::new(),
     }));
@@ -760,6 +765,7 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
     });
+    let ps_depth_only_safe = ps_depth_only_safe(&programs);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -770,7 +776,36 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, dxil: Mutex::new(None), plan: OnceLock::new() }
+    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, ps_depth_only_safe, dxil: Mutex::new(None), plan: OnceLock::new() }
+}
+
+/// Whether every pixel program in `programs` has a `DB_SHADER_CONTROL` with no
+/// depth/stencil/coverage export, kill/discard, or exec-on-fail/noop bits set.
+/// Fails closed (`false`) when `programs` has no PS stage.
+fn ps_depth_only_safe(programs: &[larp_shader::NativeProgram]) -> bool {
+    // AMD GFX10 DB_SHADER_CONTROL bits:
+    //   0: Z_EXPORT_ENABLE
+    //   1: STENCIL_TEST_VAL_EXPORT_ENABLE
+    //   2: STENCIL_OP_VAL_EXPORT_ENABLE
+    //   6: KILL_ENABLE (discard / clip)
+    //   8: MASK_EXPORT_ENABLE (SV_Coverage)
+    //  13: EXEC_ON_HIER_FAIL
+    //  14: EXEC_ON_NOOP
+    const PS_SIDE_EFFECT_BITS: u32 =
+        (1 << 0) | (1 << 1) | (1 << 2) | (1 << 6) | (1 << 8) | (1 << 13) | (1 << 14);
+    let mut saw_ps = false;
+    for p in programs {
+        if p.stage != larp_shader::HwStage::Ps {
+            continue;
+        }
+        saw_ps = true;
+        match p.io {
+            larp_shader::native::StageIo::Ps { db_shader_control, .. }
+                if (db_shader_control & PS_SIDE_EFFECT_BITS) == 0 => {}
+            _ => return false,
+        }
+    }
+    saw_ps
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -1502,6 +1537,37 @@ pub(crate) fn live_quads_report() {
     );
 }
 #[cfg(test)]
+pub(crate) fn test_translated(replaced: bool) -> Translated {
+    Translated {
+        host: larp_shader::emit::HostShader {
+            stage: larp_shader::HwStage::Ps,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        },
+        used: Vec::new(),
+        stores: false,
+        stores_by_address: false,
+        stores_images: false,
+        threads: None,
+        replaced,
+        ps_depth_only_safe: false,
+        dxil: Mutex::new(None),
+        plan: OnceLock::new(),
+    }
+}
+
+#[cfg(test)]
 mod shed_tests {
     use super::*;
     // Each fixture changes the same process-wide retained blob and byte counts.
@@ -1513,7 +1579,7 @@ mod shed_tests {
         larp_shader::emit::HostShader { stage: larp_shader::HwStage::Ps, dxil, user_data: Vec::new(), samplers: Vec::new(), static_samplers: Vec::new(), root_cbvs: Vec::new(), root_srvs: Vec::new(), root_uavs: Vec::new(), root_indexed_views: Vec::new(), half_views: Vec::new(), half_accesses: 0, lds_meetings: [0; 2], constant_reads: Vec::new(), slot_views: Vec::new() }
     }
     fn translated(dxil: Vec<u8>, replaced: bool) -> Translated {
-        let mut t = Translated { host: host_shader(dxil), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced, dxil: Mutex::new(None), plan: OnceLock::new() };
+        let mut t = Translated { host: host_shader(dxil), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced, ps_depth_only_safe: false, dxil: Mutex::new(None), plan: OnceLock::new() };
         t.store_dxil();
         t
     }
@@ -1542,7 +1608,7 @@ mod shed_tests {
     #[test]
     fn store_dxil_moves_host_dxil_into_sheddable_slot() {
         let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
-        let mut t = Translated { host: host_shader(vec![1, 2, 3, 4]), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced: false, dxil: Mutex::new(None), plan: OnceLock::new() };
+        let mut t = Translated { host: host_shader(vec![1, 2, 3, 4]), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced: false, ps_depth_only_safe: false, dxil: Mutex::new(None), plan: OnceLock::new() };
         let before = kept();
         t.store_dxil();
         assert!(t.host.dxil.is_empty());
