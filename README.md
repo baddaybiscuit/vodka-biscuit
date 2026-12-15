@@ -4,14 +4,18 @@
 
 `vodka-biscuit` is a high-performance Windows x64 fork focused on pushing native rendered frame rates, low frame-time variance, and VRAM efficiency — featuring a one-click **Turbo Preset** in the launcher.
 
-### Performance vs Stock Vodka v0.7.1 (1080p Native, RTX 5070 12 GB)
+### Performance vs Stock Vodka v0.7.5 (1080p Native, RTX 5070 12 GB, Frame Gen Off)
 
-| Metric | Stock Vodka v0.7.1 (default pacing) | `vodka-biscuit` Turbo Preset | Gain |
+| Metric | Stock Vodka v0.7.5 (`LARP_UNCAPPED=1`) | `vodka-biscuit` v0.7.5 + Turbo Preset | Gain vs v0.7.5 |
 |---|---:|---:|---:|
-| **Mean FPS** | 57.03 | **70.1 – 70.9** | **+13 FPS (+23% vs default Stock; +7–11% in GPU-heavy uncapped scenes)** |
-| **Median FPS** | 59.17 | **70.4 – 71.4** | **+11 – +12 FPS** |
-| **1% Low FPS** | 32.63 | **36.1 – 38.2** | **+3.5 – +5.5 FPS** |
-| **CPU Prep** | 3.80 ms | **3.10 – 3.40 ms** | **-0.40 to -0.70 ms** |
+| **Mean FPS** | 68.11 | **71.98** | **+3.87 FPS (+5.68%)** |
+| **Median FPS** | 68.49 (p50 `14.6 ms`) | **72.46** (p50 `13.8 ms`) | **+3.97 FPS (+5.80%)** |
+| **1% Low FPS** | 35.29 | **36.01** | **+0.72 FPS** |
+| **p99 Frame Time** | 25.04 ms | **23.42 ms** | **-1.61 ms** |
+| **CPU Prep** | 4.40 ms | **3.40 ms** | **-1.00 ms (-22.7%)** |
+| **Thin-List Wait** | 6.80 ms | **5.30 ms** | **-1.50 ms (-22.1%)** |
+
+<sub>*(Also +26.2% mean / +22.5% median FPS over Stock Vodka v0.7.1's 57.03 mean / 59.17 median FPS on the same route and hardware; 0 `no_copy`, 0 errors, 0 `nvlddmkm` faults.)*</sub>
 
 <sub>Based on **VODKA** by skuza (a fork of `larp`) · [VODKA on Fluxer](https://fluxer.gg/KWtkSeP9) · [Ko-fi](https://ko-fi.com/skuza) · [Upstream mirror](https://git.gtahub.st/skuza/vodka)</sub>
 

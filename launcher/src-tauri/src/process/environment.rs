@@ -119,12 +119,9 @@ pub(super) const NATIVE_MODS_OVERRIDE: &str = "LARP_NO_MODS";
 const TURBO_PRESET_ENV: &[(&str, &str)] = &[
     ("LARP_UNCAPPED", "1"),
     ("LARP_REFLEX", "off"),
-    ("LARP_SUBRENDER_WORKERS", "5"),
     ("LARP_HEAP_DIRECT", "1"),
     ("LARP_OBJECT_DIRECT", "1"),
     ("VODKA_SENDPREP_SPLIT_LOW", "1"),
-    ("LARP_THIN_EARLY_PRIORITY", "1"),
-    ("LARP_THIN_LARGEST_FIRST", "1"),
     ("VODKA_DIRECT_ALLOC", "1"),
     ("VODKA_DIRECT_ALLOC_SLOTS", "32"),
     ("VODKA_DIRECT_ALLOC_WIDE", "1"),
@@ -143,7 +140,6 @@ const TURBO_PRESET_ENV: &[(&str, &str)] = &[
     ("VODKA_THIN_QUANTUM_1", "1"),
     ("VODKA_SENDPREP_SPLIT_READBACK", "1"),
     ("VODKA_HEAP_DIRECT_V2", "1"),
-    ("LARP_THIN_THREADS", "4"),
     ("VODKA_SHADOW_PS_STRIP", "1"),
 ];
 
