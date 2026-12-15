@@ -443,9 +443,42 @@ pub(crate) fn forget(resource: usize) {
 /// (adapted from CUWF, vodka #1048). Registration publishes the buffer and
 /// any first copy together under KEPT. A later registration is still picked
 /// up by [`written`], which alone drains the pending copies.
+#[allow(dead_code)]
 pub(crate) fn will_copy(writes: &[usize]) -> bool {
     let kepts = kept();
     copies_written(writes, &kepts.by_resource, !kepts.first.is_empty())
+}
+
+/// Non-consuming per-list check of [`written`] for send-as-prepared when
+/// `VODKA_SENDPREP_SPLIT_READBACK=1` is enabled: returns `None` if no
+/// copyback is needed, `Some(0)` if an owed first-copy (`first`) is pending
+/// (so no prefix may be split ahead of it), or `Some(i)` for the first
+/// title-list index whose texture writes hit a readback-buffered resource.
+pub(crate) fn first_copy_list(writes: &[usize], list_ends: &[usize]) -> Option<usize> {
+    let kepts = kept();
+    first_copy_list_in(writes, list_ends, &kepts.by_resource, !kepts.first.is_empty())
+}
+
+fn first_copy_list_in<T>(
+    writes: &[usize],
+    list_ends: &[usize],
+    buffered: &HashMap<usize, T>,
+    owed: bool,
+) -> Option<usize> {
+    if owed {
+        return Some(0);
+    }
+    if buffered.is_empty() {
+        return None;
+    }
+    let mut start = 0;
+    for (i, &end) in list_ends.iter().enumerate() {
+        if writes[start..end].iter().any(|resource| buffered.contains_key(resource)) {
+            return Some(i);
+        }
+        start = end;
+    }
+    None
 }
 
 fn copies_written<T>(writes: &[usize], buffered: &HashMap<usize, T>, owed: bool) -> bool {
