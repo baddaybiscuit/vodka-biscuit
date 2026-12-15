@@ -426,6 +426,9 @@ pub(super) fn build(
         }
     }
     if !crate::platform::WRAPPED && kind == Kind::Shaders {
+        if launch.turbo_preset {
+            apply_turbo_preset(&mut child, |key| std::env::var_os(key).is_some());
+        }
         return Ok(child);
     }
 

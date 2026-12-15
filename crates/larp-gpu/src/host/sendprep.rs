@@ -658,7 +658,8 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         add(SMALL, 1);
         return false;
     }
-    if should_skip_split_for_depth(starved_split(), host.queue_depth(queue), starved_depth()) {
+    if starved_split() && should_skip_split_for_depth(true, host.queue_depth(queue), starved_depth())
+    {
         return false;
     }
     let threshold = min_weight();

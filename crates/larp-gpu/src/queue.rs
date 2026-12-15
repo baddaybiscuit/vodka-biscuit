@@ -1259,7 +1259,7 @@ pub(crate) fn presented() -> u64 {
 /// placement its parameters give; the sources expected in the common
 /// state.
 extern "system" fn present(
-    _: This,
+    this: This,
     planes: u32,
     plane_parameters: *const Plane,
     _parameters: *const u8,
@@ -1267,6 +1267,7 @@ extern "system" fn present(
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+    let _stream = (!this.is_null()).then(|| lock(&queue(this).stream_lock));
     crate::submitahead::drain(crate::submitahead::Drain::Present);
     crate::submitahead::present_frame();
     #[cfg(feature = "diagnostics")]
