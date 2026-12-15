@@ -3400,6 +3400,8 @@ thread_local! {
     static LANE_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_quad_mask`].
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_depth_only`].
+    static DEPTH_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_kills_going_on`].
     static KILLS_GO_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -3422,6 +3424,17 @@ pub(super) fn with_kills_going_on<R>(f: impl FnOnce() -> R) -> R {
 /// stencil). Every other translation is as before.
 pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
     crate::with_translation_setting(&QUAD_MASK, true, f)
+}
+
+/// Runs `f` with vertex and mesh programs lowered as depth-only variants
+/// ([`super::translate_depth_only`]): non-system-value (`kind == 0`) vertex
+/// and primitive parameter exports are dropped so DCE eliminates unused
+/// attribute fetches and ALU, while system values (`SV_Position`,
+/// `SV_ClipDistance`, `SV_CullDistance`, `SV_RenderTargetArrayIndex`,
+/// `SV_ViewportArrayIndex`, `SV_CullPrimitive`, and mesh `emitIndices`) are
+/// preserved intact.
+pub(super) fn with_depth_only<R>(f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&DEPTH_ONLY, true, f)
 }
 
 /// Runs `f` with console wave64 compute programs lowered as for a host of 64-lane waves and
@@ -3758,6 +3771,11 @@ impl<'a> Lower<'a> {
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
+        let depth_only = DEPTH_ONLY.get() && matches!(x.native.stage, HwStage::Vs | HwStage::Ms);
+        s.depth_only = depth_only;
+        if depth_only {
+            s.outputs.retain(|o| o.kind != 0);
+        }
         let quad_mask = s.pixel && QUAD_MASK.get();
         if quad_mask && !s.inputs.iter().any(|e| e.kind == 3) {
             // (in a row of its own after the program's)
@@ -4016,6 +4034,9 @@ impl<'a> Lower<'a> {
                 }
             }
             s.prims = x.prims.clone();
+            if depth_only {
+                s.prims.retain(|o| o.kind != 0);
+            }
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
             s.mesh = Some(super::shader::Mesh {
@@ -16065,6 +16086,9 @@ impl<'a> Lower<'a> {
             if let Some((id, col)) = found {
                 stores.push((id, col, value, None));
             }
+        }
+        if stores.is_empty() {
+            return Ok(());
         }
         fn elements<'l>(l: &'l mut Lower, primitive: bool) -> &'l mut Vec<SigElement> {
             if primitive {
