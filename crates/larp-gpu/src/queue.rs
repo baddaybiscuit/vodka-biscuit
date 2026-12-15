@@ -247,10 +247,16 @@ fn submit_cut_inner(this: This, lists: &[This], notify_dlssfg: bool) {
         return;
     };
     // `LARP_SUBMIT_AHEAD`: detach host lists on the title thread and prepare/submit on the layer thread.
-    if crate::submitahead::on() {
+    // `VODKA_SUBMIT_PIPE`: the same hand-off per piece, but only once the lists are translated
+    // (the streaming caller waits for them) and with the frame-generation note left to the
+    // caller (`notify_dlssfg`), which makes it once per call, in the call's original order.
+    // Every piece of a call takes this branch, so none overtakes a piece already queued.
+    if crate::submitahead::on() || crate::submitahead::pipe_on() {
         let began = std::time::Instant::now();
         let ahead = Ahead::take(this, lists);
-        crate::dlssfg::submitted(lists);
+        if notify_dlssfg {
+            crate::dlssfg::submitted(lists);
+        }
         crate::submitahead::push_lists(ahead, began);
         return;
     }
