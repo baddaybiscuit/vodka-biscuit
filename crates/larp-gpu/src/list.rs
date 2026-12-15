@@ -3236,6 +3236,17 @@ pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
     thin::submitted(lists)
 }
 
+/// Whether `VODKA_THIN_STREAM_SUBMIT=1` is enabled.
+pub(crate) fn thin_stream_submit() -> bool {
+    thin::stream_submit()
+}
+
+/// Begins a thin-list submission without blocking yet, allowing `queue::execute`
+/// to stream a finished prefix under `VODKA_THIN_STREAM_SUBMIT=1`.
+pub(crate) fn thin_submit_begin(lists: &[This]) -> thin::SubmittedBatch {
+    thin::submit_begin(lists)
+}
+
 /// Before the title rewrites a global block's table (the caller lets one
 /// rewrite run at a time): while the returned guard lives, the persistent
 /// tables this thread writes are kept from draws being translated (none unless

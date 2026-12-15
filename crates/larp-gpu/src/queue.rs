@@ -38,6 +38,11 @@ struct Queue {
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
     held: std::sync::Mutex<VecDeque<Held>>,
+    /// Per-queue ordering lock held across prefix+tail submission when
+    /// `VODKA_THIN_STREAM_SUBMIT=1` streams a finished prefix early, and
+    /// also taken by `signal` and `wait` so no concurrent queue call can
+    /// interleave between the two pieces. Always acquired before `held`.
+    stream_lock: std::sync::Mutex<()>,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
@@ -234,6 +239,10 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// lists. [`release_held`] runs the queue's line as far as the values are
 /// there, now and whenever a submission has run.
 fn submit_cut(this: This, lists: &[This]) {
+    submit_cut_inner(this, lists, true);
+}
+
+fn submit_cut_inner(this: This, lists: &[This], notify_dlssfg: bool) {
     let Some(host) = crate::host::host() else {
         return;
     };
@@ -296,7 +305,9 @@ fn submit_cut(this: This, lists: &[This]) {
     // An upscaler dispatch among them is the one the next present's frame
     // generation goes by, whether its list runs now or is held at a wait:
     // the present runs what the queues still hold before it shows anything.
-    crate::dlssfg::submitted(lists);
+    if notify_dlssfg {
+        crate::dlssfg::submitted(lists);
+    }
     if first < lists.len() {
         let parts = crate::list::detach_parts(&lists[first..]);
         static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -718,6 +729,7 @@ pub(crate) extern "system" fn create(
         kind: desc.kind,
         desc,
         held: Default::default(),
+        stream_lock: Default::default(),
     });
     object::hand_out(QUEUE, queue, iid, &QUEUE_IIDS, out)
 }
@@ -795,9 +807,79 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         return;
     }
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
+    let _stream = (!this.is_null()).then(|| lock(&queue(this).stream_lock));
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        // `VODKA_THIN_STREAM_SUBMIT=1`: on a graphics queue with `late` on and
+        // `LARP_SUBMIT_AHEAD` off, submit a contiguous already-translated prefix
+        // immediately while remaining lists finish translating on workers.
+        if crate::list::thin_on()
+            && crate::list::thin_stream_submit()
+            && !this.is_null()
+            && !crate::submitahead::on()
+            && crate::host::late()
+            && crate::queues::for_kind(queue(this).kind) == 0
+            && lists.len() >= 2
+        {
+            let mut batch = crate::list::thin_submit_begin(lists);
+            if let Some(k) = batch.ready_prefix_for_stream()
+                && lock(&queue(this).held).is_empty()
+            {
+                let prefix = batch.take_prefix(k);
+                if crate::host::sendprep::prefix_safe_for_stream(&prefix) {
+                    larp_tracy::title_thread_name("title: submits");
+                    let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+                    #[cfg(feature = "diagnostics")]
+                    crate::passes::submitted(
+                        this as usize,
+                        queue(this).kind,
+                        prefix.iter().flat_map(|&l| crate::list::host_parts(l)),
+                    );
+                    submit_cut_inner(this, &prefix, false);
+                    let tail = batch.finish();
+                    #[cfg(feature = "diagnostics")]
+                    crate::passes::submitted(
+                        this as usize,
+                        queue(this).kind,
+                        tail.iter().flat_map(|&l| crate::list::host_parts(l)),
+                    );
+                    if !tail.is_empty() {
+                        submit_cut_inner(this, &tail, false);
+                    }
+                    let mut all = prefix;
+                    all.extend_from_slice(&tail);
+                    crate::dlssfg::submitted(&all);
+                    return;
+                }
+                // Prefix failed readback/wait/sync check: finish tail and submit
+                // the full batch together in original order.
+                let tail = batch.finish();
+                let mut all = prefix;
+                all.extend_from_slice(&tail);
+                larp_tracy::title_thread_name("title: submits");
+                let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+                #[cfg(feature = "diagnostics")]
+                crate::passes::submitted(
+                    this as usize,
+                    queue(this).kind,
+                    all.iter().flat_map(|&l| crate::list::host_parts(l)),
+                );
+                submit_cut(this, &all);
+                return;
+            }
+            let made = batch.finish();
+            larp_tracy::title_thread_name("title: submits");
+            let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+            #[cfg(feature = "diagnostics")]
+            crate::passes::submitted(
+                this as usize,
+                queue(this).kind,
+                made.iter().flat_map(|&l| crate::list::host_parts(l)),
+            );
+            submit_cut(this, &made);
+            return;
+        }
         // Lists whose calls are written down: the lists of ours made from them.
         let made;
         let lists = if crate::list::thin_on() {
@@ -897,6 +979,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
+    let _stream = (!this.is_null()).then(|| lock(&queue(this).stream_lock));
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
@@ -934,6 +1017,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
+    let _stream = (!this.is_null()).then(|| lock(&queue(this).stream_lock));
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
     if !this.is_null() && crate::submitahead::busy() {

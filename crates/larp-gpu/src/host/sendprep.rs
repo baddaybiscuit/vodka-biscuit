@@ -386,6 +386,30 @@ fn quick_weight(lists: &[This], threshold: u64) -> u64 {
     total
 }
 
+/// Checks whether an already-translated prefix is safe to stream immediately
+/// under `VODKA_THIN_STREAM_SUBMIT=1`:
+/// - no memory-value wait (`cut_list`)
+/// - no setup sync (`has_setup_sync`)
+/// - no readback-buffered texture write and no owed first-copy (`first_copy_list`)
+pub(crate) fn prefix_safe_for_stream(prefix: &[This]) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
+    let mut textures = TextureWrites::new();
+    let mut tex_ends = smallvec::SmallVec::<[usize; 32]>::with_capacity(prefix.len());
+    for &list in prefix {
+        if crate::list::cut_list(list) || crate::list::has_setup_sync(list) {
+            return false;
+        }
+        for h in crate::list::host_lists_of(list) {
+            let d = h.deferred();
+            textures.extend(d.wrote.keys().copied());
+        }
+        tex_ends.push(textures.len());
+    }
+    crate::copyback::buffers::first_copy_list(&textures, &tex_ends).is_none()
+}
+
 /// Plans the cuts of `lists` (the call's lists that run at once).
 #[cfg(test)]
 fn plan(lists: &[This]) -> Plan {
