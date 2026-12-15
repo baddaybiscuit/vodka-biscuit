@@ -250,6 +250,10 @@ pub(crate) struct Host {
     /// Per host queue, the value of `copy_fence` it was told to wait for
     /// last, or found reached ([`Host::behind_copies`]).
     copy_waited: Mutex<[u64; 2]>,
+    /// Optional secondary copy queue (`VODKA_BULK_COPY_QUEUE=1`, default off)
+    /// for large streaming/bulk uploads, keeping small per-frame uploads on
+    /// `copy_queue` unblocked behind multi-millisecond streaming bursts.
+    bulk_copies: Option<BulkCopyLane>,
     /// Signalled on the graphics queue behind changes to the tile mappings
     /// of the pieces' buffers ([`Host::geometry_tiles_sent`]): the last
     /// value signalled, and the value the copy queue was told to wait for
@@ -2405,6 +2409,16 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             ..Default::default()
         })?;
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let bulk_copies = if bulk_copy_queue_threshold().is_some() {
+            let bulk_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                ..Default::default()
+            })?;
+            let bulk_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            Some(BulkCopyLane::new(bulk_queue, bulk_fence))
+        } else {
+            None
+        };
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
@@ -2459,6 +2473,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
             copy_waited: Mutex::new([0; 2]),
+            bulk_copies,
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
@@ -7658,6 +7673,157 @@ fn inline_tiny_copies_limit() -> Option<u64> {
     })
 }
 
+/// Default minimum batch size in KiB routed to the secondary bulk copy queue
+/// when `VODKA_BULK_COPY_QUEUE=1` is enabled.
+const DEFAULT_BULK_COPY_KB: u64 = 512;
+
+fn parse_bulk_copy_queue(enabled_raw: Option<&str>, kb_raw: Option<&str>) -> Option<u64> {
+    let enabled = enabled_raw
+        .map(str::trim)
+        .is_some_and(|v| {
+            v.eq_ignore_ascii_case("1")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes")
+        });
+    if !enabled {
+        return None;
+    }
+    let kb = kb_raw
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_BULK_COPY_KB);
+    Some(kb.saturating_mul(1024))
+}
+
+fn should_route_bulk_copy(total_bytes: u64, threshold: Option<u64>) -> bool {
+    let Some(min_bytes) = threshold else {
+        return false;
+    };
+    total_bytes > 0 && total_bytes >= min_bytes
+}
+
+/// `VODKA_BULK_COPY_QUEUE=1` (default off) with optional `VODKA_BULK_COPY_KB`
+/// (default `512`): returns `Some(min_bytes)` when large streaming/bulk
+/// uploads should be routed onto the secondary `D3D12_COMMAND_LIST_TYPE_COPY`
+/// queue (`Host::bulk_copies`) with independent fence tracking.
+fn bulk_copy_queue_threshold() -> Option<u64> {
+    static THRESHOLD: OnceLock<Option<u64>> = OnceLock::new();
+    *THRESHOLD.get_or_init(|| {
+        let threshold = parse_bulk_copy_queue(
+            std::env::var("VODKA_BULK_COPY_QUEUE").ok().as_deref(),
+            std::env::var("VODKA_BULK_COPY_KB").ok().as_deref(),
+        );
+        if let Some(bytes) = threshold {
+            tracing::info!(
+                min_bytes = bytes,
+                min_kb = bytes / 1024,
+                "host copies: secondary bulk copy queue enabled (VODKA_BULK_COPY_QUEUE=1)"
+            );
+        }
+        threshold
+    })
+}
+
+/// Tracks which destination resources were uploaded at which
+/// `bulk_copies_fence` value so host submissions only wait on the exact
+/// bulk-copy fence value required by the resources they touch.
+#[derive(Default)]
+struct BulkCopyDeps {
+    by_resource: FastMap<usize, u64>,
+    untracked_fence: u64,
+}
+
+impl BulkCopyDeps {
+    fn record(&mut self, fence_value: u64, resources: impl IntoIterator<Item = usize>) {
+        if fence_value == 0 {
+            return;
+        }
+        for key in resources {
+            let entry = self.by_resource.entry(key).or_insert(0);
+            if fence_value > *entry {
+                *entry = fence_value;
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    fn record_untracked(&mut self, fence_value: u64) {
+        if fence_value > self.untracked_fence {
+            self.untracked_fence = fence_value;
+        }
+    }
+
+    fn prune(&mut self, completed_fence: u64) {
+        if completed_fence == 0 {
+            return;
+        }
+        self.by_resource.retain(|_, &mut val| val > completed_fence);
+        if self.untracked_fence <= completed_fence {
+            self.untracked_fence = 0;
+        }
+    }
+
+    fn required_fence(&self, mut touches: impl FnMut(usize) -> bool) -> u64 {
+        let mut needed = self.untracked_fence;
+        for (&key, &val) in &self.by_resource {
+            if val > needed && touches(key) {
+                needed = val;
+            }
+        }
+        needed
+    }
+
+    fn max_fence(&self) -> u64 {
+        let mut needed = self.untracked_fence;
+        for &val in self.by_resource.values() {
+            if val > needed {
+                needed = val;
+            }
+        }
+        needed
+    }
+}
+
+struct BulkCopyLane {
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    sent: std::sync::atomic::AtomicU64,
+    waited: Mutex<[u64; 2]>,
+    tiles_waited: std::sync::atomic::AtomicU64,
+    deps: Mutex<BulkCopyDeps>,
+    lists: Mutex<Vec<(u64, Option<crate::allocators::Lease>, ID3D12GraphicsCommandList)>>,
+    retired: Mutex<Vec<(u64, Box<dyn std::any::Any + Send>)>>,
+}
+
+impl BulkCopyLane {
+    fn new(queue: ID3D12CommandQueue, fence: ID3D12Fence) -> Self {
+        Self {
+            queue,
+            fence,
+            sent: std::sync::atomic::AtomicU64::new(0),
+            waited: Mutex::new([0; 2]),
+            tiles_waited: std::sync::atomic::AtomicU64::new(0),
+            deps: Mutex::new(BulkCopyDeps::default()),
+            lists: Mutex::new(Vec::new()),
+            retired: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn completed(&self) -> u64 {
+        // SAFETY: a plain query on our fence.
+        unsafe { self.fence.GetCompletedValue() }
+    }
+
+    fn drain_retired(&self, completed: u64) {
+        let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        retired.retain(|(fence_val, _)| *fence_val > completed);
+    }
+
+    fn retire_at<T: Send + 'static>(&self, fence_value: u64, value: T) {
+        self.retired.lock().unwrap_or_else(|e| e.into_inner()).push((fence_value, Box::new(value)));
+    }
+}
+
 /// Whether pre-submission helper lists on `GRAPHICS` (`object_send`,
 /// `texture_drain`, `mips_send`, `readback_up`) coalesce into the submission's
 /// `ExecuteCommandLists` batch instead of submitting separate
@@ -8232,6 +8398,36 @@ impl Host {
             );
             if inline && let Some(batch) = coalesce.as_deref_mut() {
                 self.inline_tiny_copies_send(number, up, batch);
+            } else if self.bulk_copies.is_some()
+                && should_route_bulk_copy(total_bytes, bulk_copy_queue_threshold())
+                && up.iter().all(|send| send.own_buffer())
+            {
+                let copies: Vec<_> = up
+                    .iter()
+                    .map(|send| CopyUp {
+                        class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                        to: &send.copy.buffer,
+                        from: &send.upload,
+                        offset: send.offset,
+                        at: 0,
+                        len: send.len,
+                    })
+                    .collect();
+                let keys: Vec<usize> = up.iter().map(|send| std::sync::Arc::as_ptr(&send.copy) as usize).collect();
+                self.bulk_copies_behind_tiles();
+                if let Some(fence_val) = self.bulk_copy_send(&copies, keys) {
+                    if let Some(lane) = &self.bulk_copies {
+                        for send in up {
+                            lane.retire_at(fence_val, send.upload);
+                            lane.retire_at(fence_val, send.copy);
+                        }
+                    }
+                } else {
+                    for send in up {
+                        retire(send.upload);
+                        retire(send.copy);
+                    }
+                }
             } else {
                 let copies: Vec<_> = up
                     .iter()
@@ -8710,6 +8906,159 @@ impl Host {
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
     }
 
+    /// A copy-queue command list for [`Host::bulk_copy_send`], recycled once
+    /// its `bulk_copies_fence` value has completed on the GPU.
+    fn bulk_copy_list(&self, lane: &BulkCopyLane) -> Option<Small> {
+        let completed = lane.completed();
+        lane.drain_retired(completed);
+        let kept = {
+            let mut pool = lane.lists.lock().unwrap_or_else(|e| e.into_inner());
+            for (_, lease, _) in pool.iter_mut().filter(|(v, ..)| *v <= completed) {
+                *lease = None;
+            }
+            pool.iter().position(|(v, ..)| *v <= completed).map(|i| pool.swap_remove(i).2)
+        };
+        let list = match kept {
+            Some(list) => list,
+            None => self.closed_list(crate::allocators::COPY)?,
+        };
+        match crate::submitzones::host(|| crate::allocators::open(crate::allocators::COPY, &list)) {
+            Ok(lease) => Some((lease, list)),
+            Err(e) => {
+                tracing::warn!(error = %e, "bulk copy queue: no list");
+                None
+            }
+        }
+    }
+
+    /// Orders [`Host::bulk_copies`] behind any signalled tile-mapping updates
+    /// on `tiles_fence`, mirroring [`Host::copies_behind_tiles`].
+    fn bulk_copies_behind_tiles(&self) {
+        let Some(lane) = &self.bulk_copies else {
+            return;
+        };
+        let value = self.tiles_sent.load(Ordering::Relaxed);
+        if value <= lane.tiles_waited.load(Ordering::Relaxed) {
+            return;
+        }
+        lane.tiles_waited.store(value, Ordering::Relaxed);
+        // SAFETY: a plain query.
+        if unsafe { self.tiles_fence.GetCompletedValue() } >= value {
+            return;
+        }
+        // SAFETY: our bulk copy queue and our tiles fence.
+        if let Err(e) = unsafe { lane.queue.Wait(&self.tiles_fence, value) } {
+            fail(format_args!("the bulk copy queue could not be told to wait for the tile mappings ({e})"));
+        }
+        crate::pieces::copies_waited();
+    }
+
+    /// Sends a batch of large streaming/bulk copies on [`Host::bulk_copies`],
+    /// signals `bulk_copies_fence`, and records the touched destination keys
+    /// in [`BulkCopyDeps`]. Returns the signalled fence value, or `None` if
+    /// the plan was empty.
+    fn bulk_copy_send<R: std::borrow::Borrow<ID3D12Resource>>(
+        &self,
+        copies: &[CopyUp<R>],
+        resource_keys: impl IntoIterator<Item = usize>,
+    ) -> Option<u64> {
+        let _zone = larp_tracy::zone!("bulk_copy_send");
+        let lane = self.bulk_copies.as_ref()?;
+        if copies.is_empty() {
+            return None;
+        }
+        let upload = |index: usize| copies[index].upload();
+        let plan = copy_stream::prepare(copies.len(), upload);
+        if plan.is_empty() {
+            return None;
+        }
+        let Some((lease, list)) = self.bulk_copy_list(lane) else {
+            fail(format_args!("no list for the bulk copy queue"));
+        };
+        let mut counts = [0; 2 * COPY_CLASSES];
+        // SAFETY: the list's last bulk fence completed; caller retires source
+        // and destination buffers against the returned bulk fence value.
+        let sent = unsafe {
+            crate::submitzones::host(|| -> windows::core::Result<()> {
+                plan.emit(upload, |index, at, offset, len| {
+                    let copy = &copies[index];
+                    list.CopyBufferRegion(copy.to.borrow(), at, copy.from.borrow(), offset, len);
+                    counts[2 * copy.class as usize] += 1;
+                    counts[2 * copy.class as usize + 1] += len;
+                });
+                list.Close()?;
+                crate::residency::execute(&lane.queue, &[Some((*list).clone())]);
+                Ok(())
+            })
+        };
+        if let Err(e) = sent {
+            fail(format_args!("copies could not be sent on the bulk copy queue ({e})"));
+        }
+        let value = lane.sent.load(Ordering::Acquire) + 1;
+        // SAFETY: our bulk copy queue and its fence.
+        if let Err(e) = unsafe { lane.queue.Signal(&lane.fence, value) } {
+            fail(format_args!("the bulk copy queue's fence could not be signalled ({e})"));
+        }
+        lane.sent.store(value, Ordering::Release);
+        lane.lists.lock().unwrap_or_else(|e| e.into_inner()).push((value, Some(lease), list));
+        {
+            let mut deps = lane.deps.lock().unwrap_or_else(|e| e.into_inner());
+            deps.prune(lane.completed());
+            deps.record(value, resource_keys);
+        }
+        for (counter, count) in COPY_COUNTS.iter().zip(counts) {
+            if count != 0 {
+                counter.fetch_add(count, Ordering::Relaxed);
+            }
+        }
+        COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+        COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
+        Some(value)
+    }
+
+    /// Orders host queue `queue` behind [`Host::bulk_copies`] ONLY at the
+    /// exact `bulk_copies_fence` value required by resources touched by this
+    /// submission (or conservatively at `max_fence()` when `touch` is
+    /// unavailable). Submissions that do not touch any in-flight bulk-copied
+    /// resource skip the wait completely.
+    fn behind_bulk_copies(&self, queue: usize, touch: Option<&FlightTouch>) {
+        let Some(lane) = &self.bulk_copies else {
+            return;
+        };
+        let sent = lane.sent.load(Ordering::Acquire);
+        if sent == 0 {
+            return;
+        }
+        let completed = lane.completed();
+        lane.drain_retired(completed);
+        let required = {
+            let mut deps = lane.deps.lock().unwrap_or_else(|e| e.into_inner());
+            deps.prune(completed);
+            match touch {
+                Some(FlightTouch::Ready(t)) => deps.required_fence(|key| t.names(key)),
+                Some(FlightTouch::Pending { .. }) | None => deps.max_fence(),
+            }
+        };
+        if required == 0 || completed >= required {
+            return;
+        }
+        let mut waited = lane.waited.lock().unwrap_or_else(|e| e.into_inner());
+        if required <= waited[queue] {
+            return;
+        }
+        waited[queue] = required;
+        COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
+        if lane.completed() >= required {
+            return;
+        }
+        // SAFETY: our host queue and bulk copy fence at a signalled value.
+        if let Err(e) = unsafe { self.queues[queue].Wait(&lane.fence, required) } {
+            fail(format_args!("a host queue could not be told to wait for the bulk copy queue ({e})"));
+        }
+        COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
+        crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
+    }
+
     /// Ahead of submission `number`'s lists and of everything else of it:
     /// the pieces' bytes waiting to go up (`crate::pieces`), on the copy
     /// queue, as the title's pager puts its page mappings on a copy queue of
@@ -8729,6 +9078,25 @@ impl Host {
             return;
         }
         crate::sparse::send(self);
+        let total_bytes: u64 = copies.iter().fold(0u64, |acc, c| acc.saturating_add(c.len));
+        if self.bulk_copies.is_some() && should_route_bulk_copy(total_bytes, bulk_copy_queue_threshold()) {
+            let keys: Vec<usize> = copies.iter().map(|c| c.to.as_raw() as usize).collect();
+            self.bulk_copies_behind_tiles();
+            let fence_val = self.bulk_copy_send(&copies, keys);
+            crate::pieces::sent(&copies);
+            if let (Some(lane), Some(fence_val)) = (&self.bulk_copies, fence_val) {
+                for c in copies {
+                    lane.retire_at(fence_val, c.from);
+                    lane.retire_at(fence_val, c.to);
+                }
+            } else {
+                for c in copies {
+                    retire(c.from);
+                    retire(c.to);
+                }
+            }
+            return;
+        }
         self.copies_behind_tiles();
         self.copy_send(number, &copies);
         crate::pieces::sent(&copies);
@@ -11885,6 +12253,7 @@ impl Host {
                 // skipped all copy-queue drains for `this_submission`.
                 if !fast_present {
                     self.behind_copies(queue);
+                    self.behind_bulk_copies(queue, touch.as_ref());
                 }
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
@@ -11985,6 +12354,7 @@ impl Host {
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
         // Behind every copy the copy queue was sent so far, as above.
         self.behind_copies(crate::queues::GRAPHICS);
+        self.behind_bulk_copies(crate::queues::GRAPHICS, None);
         for (i, group) in groups.iter().enumerate() {
             let _zone = larp_tracy::zone!("synchronous submission: run and wait");
             let started = std::time::Instant::now();
@@ -19636,5 +20006,77 @@ mod fast_present_async_tests {
         ends.retain(|&end| end < lists.len());
         assert_eq!(lists, vec!["p0", "p1", "g0", "g1", "g2"]);
         assert_eq!(ends, vec![2, 3]);
+    }
+}
+
+#[cfg(test)]
+mod bulk_copy_queue_tests {
+    use super::*;
+
+    #[test]
+    fn env_parsing_defaults_off_and_honors_kb() {
+        assert_eq!(parse_bulk_copy_queue(None, None), None);
+        assert_eq!(parse_bulk_copy_queue(Some(""), None), None);
+        assert_eq!(parse_bulk_copy_queue(Some("0"), None), None);
+        assert_eq!(parse_bulk_copy_queue(Some("false"), Some("128")), None);
+        assert_eq!(parse_bulk_copy_queue(Some("off"), Some("256")), None);
+        assert_eq!(parse_bulk_copy_queue(Some("1"), None), Some(512 * 1024));
+        assert_eq!(parse_bulk_copy_queue(Some("true"), Some("1024")), Some(1024 * 1024));
+        assert_eq!(parse_bulk_copy_queue(Some("YES"), Some(" 256 ")), Some(256 * 1024));
+        assert_eq!(parse_bulk_copy_queue(Some("on"), Some("0")), Some(0));
+        assert_eq!(parse_bulk_copy_queue(Some("1"), Some("invalid")), Some(512 * 1024));
+    }
+
+    #[test]
+    fn threshold_routing_gates_by_size_and_flag() {
+        let threshold = Some(512 * 1024);
+        assert!(!should_route_bulk_copy(0, threshold));
+        assert!(!should_route_bulk_copy(512 * 1024 - 1, threshold));
+        assert!(should_route_bulk_copy(512 * 1024, threshold));
+        assert!(should_route_bulk_copy(4 * 1024 * 1024, threshold));
+        assert!(!should_route_bulk_copy(4 * 1024 * 1024, None));
+        assert!(should_route_bulk_copy(1, Some(0)));
+        assert!(!should_route_bulk_copy(0, Some(0)));
+    }
+
+    #[test]
+    fn fence_dependency_tracking_exact_and_pruning() {
+        let mut deps = BulkCopyDeps::default();
+        assert_eq!(deps.required_fence(|_| true), 0);
+        assert_eq!(deps.max_fence(), 0);
+
+        // Batch 1 uploads resources 0x100 and 0x200 at fence 3.
+        deps.record(3, [0x100, 0x200]);
+        // Batch 2 uploads resource 0x300 at fence 7.
+        deps.record(7, [0x300]);
+        // Batch 3 re-uploads resource 0x100 at fence 9.
+        deps.record(9, [0x100]);
+
+        // Unrelated submission does not wait at all.
+        assert_eq!(deps.required_fence(|k| k == 0x999), 0);
+        // Touching only 0x200 waits only for fence 3 (not 7 or 9).
+        assert_eq!(deps.required_fence(|k| k == 0x200), 3);
+        // Touching 0x200 and 0x300 waits for max(3, 7) = 7.
+        assert_eq!(deps.required_fence(|k| k == 0x200 || k == 0x300), 7);
+        // Touching 0x100 waits for its latest upload fence 9.
+        assert_eq!(deps.required_fence(|k| k == 0x100), 9);
+        // Conservative fallback waits for max fence 9.
+        assert_eq!(deps.max_fence(), 9);
+
+        // Pruning at completed=7 clears 0x200 (3) and 0x300 (7), keeps 0x100 (9).
+        deps.prune(7);
+        assert_eq!(deps.required_fence(|k| k == 0x200), 0);
+        assert_eq!(deps.required_fence(|k| k == 0x300), 0);
+        assert_eq!(deps.required_fence(|k| k == 0x100), 9);
+
+        // Untracked upload at fence 12 forces any submission to wait for at least 12.
+        deps.record_untracked(12);
+        assert_eq!(deps.required_fence(|_| false), 12);
+        assert_eq!(deps.max_fence(), 12);
+
+        // Pruning at completed=12 clears everything.
+        deps.prune(12);
+        assert_eq!(deps.required_fence(|_| true), 0);
+        assert_eq!(deps.max_fence(), 0);
     }
 }
