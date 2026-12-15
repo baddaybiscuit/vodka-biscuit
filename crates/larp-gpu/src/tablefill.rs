@@ -126,6 +126,15 @@ pub(crate) const CLASS_SHIFT: u32 = 16;
 /// The entry's index in the table.
 pub(crate) const INDEX: u32 = 0xFFFF;
 
+fn batch_requested(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+pub(crate) fn batch_compare() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| batch_requested(std::env::var("VODKA_DESC_BATCH_CMP").ok().as_deref()))
+}
+
 thread_local! {
     /// The thread's last fill no bind has taken: the table's address and
     /// its layout (0: none).
@@ -318,6 +327,14 @@ fn append_valid_entries(mut words: &[[u8; 4]], count: u32, runs: [usize; 3], out
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn batch_compare_requires_exact_opt_in() {
+        for value in [None, Some(""), Some("0"), Some("true"), Some(" 1")] {
+            assert!(!batch_requested(value));
+        }
+        assert!(batch_requested(Some("1")));
+    }
 
     #[test]
     fn bulk_decode_appends_entries_and_fallback_omits_invalid_slots() {
