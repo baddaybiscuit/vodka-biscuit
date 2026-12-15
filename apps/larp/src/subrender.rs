@@ -128,7 +128,7 @@ enum AsyncComputeMode {
     Off,
     /// Keep async compute on for all workers (`VODKA_ASYNC_8W=1` with table relocation).
     Full,
-    /// Keep async compute on for workers 0..5, none for worker 6 (`VODKA_ASYNC_6W=1`).
+    /// Keep async compute on for the first five workers, none for worker 6 (`VODKA_ASYNC_6W=1`).
     SixWorkerFiveAsync,
 }
 
@@ -140,7 +140,7 @@ static TITLE_ADDED_FIRST: AtomicU8 = AtomicU8::new(0);
 /// Returns true if the current thread is worker 6 (index 5, no async context)
 /// under `VODKA_ASYNC_6W=1`.
 fn current_worker_is_no_async() -> bool {
-    if !ASYNC_6W_ACTIVE.load(Ordering::Relaxed) {
+    if !ASYNC_6W_ACTIVE.load(Ordering::Acquire) {
         return false;
     }
     let tls_idx = ASYNC_6W_TLS_INDEX.load(Ordering::Relaxed);
@@ -174,118 +174,61 @@ fn current_worker_is_no_async() -> bool {
 ///
 /// Covers the heavy shadow, G-buffer, lighting, and post-FX phases; excludes
 /// RT BVH (`0x0093_cd10`, `pid=78`) and any unproven phase.
-fn is_graphics_only_phase(fn_rva: usize, _pid: u32) -> bool {
+fn is_graphics_only_phase(fn_rva: usize, pid: u32) -> bool {
     matches!(
-        fn_rva,
-        0x015b_4aa0 // pid=1  lighting
-            | 0x0125_8ad0 // pid=11 scene/water/SSR
-            | 0x0111_c540 // pid=23/24/25 G-buffer / shadows
-            | 0x0065_7280 // pid=21 paraboloid shadows
-            | 0x004a_db60 // pid=15 postfx
+        (fn_rva, pid),
+        (0x015b_4aa0, 1) // lighting
+            | (0x0125_8ad0, 11) // scene/water/SSR
+            | (0x0111_c540, 23..=25) // G-buffer / shadows
+            | (0x0065_7280, 21) // paraboloid shadows
+            | (0x004a_db60, 15) // postfx
     )
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Worker6Pick {
-    /// An eligible graphics-only phase is at offset `j` from the ring head.
-    EligibleAt(usize),
-    /// Only non-graphics-only phases are queued in the current wave segment;
-    /// worker 6 must yield them to workers 0..5.
-    YieldToAsyncWorkers,
+/// The title uses NULL entries to end a worker's wave. They carry a
+/// queue credit, just like phases, and must still be consumed.
+enum Worker6Head {
+    Empty,
+    WaveEnd,
+    Phase { routine: usize, id: u32 },
 }
 
-/// Selects the first graphics-only phase in the current wave segment for
-/// worker 6, or instructs worker 6 to yield to async-capable workers.
-fn pick_for_worker6(segment: &[(usize, u32)]) -> Worker6Pick {
-    for (j, &(fn_rva, pid)) in segment.iter().enumerate() {
-        if is_graphics_only_phase(fn_rva, pid) {
-            return Worker6Pick::EligibleAt(j);
+fn worker6_lock_eligible<R>(
+    mut lock_and_read: impl FnMut() -> (R, Worker6Head),
+    mut yield_credit: impl FnMut(),
+) -> R {
+    loop {
+        let (locked, head) = lock_and_read();
+        match head {
+            Worker6Head::WaveEnd => return locked,
+            Worker6Head::Phase { routine, id } if is_graphics_only_phase(routine, id) => return locked,
+            _ => yield_credit(),
         }
     }
-    Worker6Pick::YieldToAsyncWorkers
 }
 
-/// Wake-up-safe coordination gate for worker 6 when only async-needing phases
-/// are queued. Uses a monotonic generation counter under a `Mutex` + `Condvar`
-/// so a notification between releasing the queue lock and sleeping is never lost.
-struct Worker6Gate {
-    epoch: Mutex<u64>,
-    cv: Condvar,
-    yields: AtomicU64,
-}
-
-impl Worker6Gate {
-    fn new() -> Self {
-        Self {
-            epoch: Mutex::new(0),
-            cv: Condvar::new(),
-            yields: AtomicU64::new(0),
+/// The title queue's semaphore packs its credit count into the high word.
+/// Mirror the worker acquire and producer release paths, including the
+/// title helpers for the contended states of the packed word.
+unsafe fn worker6_queue_credit(base: usize, acquire: bool) {
+    const CREDIT: i64 = 1 << 32;
+    let counter = unsafe { &*((base + 0x9C3_BE58) as *const std::sync::atomic::AtomicI64) };
+    let slow: extern "system" fn(usize, u32, *mut i64) -> u8 =
+        unsafe { std::mem::transmute(base + if acquire { 0x6180 } else { 0x62D0 }) };
+    let mut current = counter.load(Ordering::Acquire);
+    loop {
+        if (acquire && current < CREDIT) || (!acquire && current < 0) {
+            if slow(counter.as_ptr() as usize, 1, &mut current) != 0 {
+                return;
+            }
+        } else {
+            let next = if acquire { current - CREDIT } else { current + CREDIT };
+            match counter.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(observed) => current = observed,
+            }
         }
     }
-
-    fn park_gen(&self) -> u64 {
-        *self.epoch.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn notify_work_changed(&self) {
-        let mut g = self.epoch.lock().unwrap_or_else(|e| e.into_inner());
-        *g = g.wrapping_add(1);
-        self.cv.notify_all();
-    }
-
-    /// Waits until `park_gen` advances past `seen_gen` or `timeout` elapses.
-    /// Returns `true` if woken by a generation change (no lost wake-up).
-    fn wait_for_change(&self, seen_gen: u64, timeout: std::time::Duration) -> bool {
-        let g = self.epoch.lock().unwrap_or_else(|e| e.into_inner());
-        if *g != seen_gen {
-            return true;
-        }
-        let (guard, _) = self
-            .cv
-            .wait_timeout_while(g, timeout, |cur| *cur == seen_gen)
-            .unwrap_or_else(|e| e.into_inner());
-        *guard != seen_gen
-    }
-
-    /// Executes the wake-up-safe credit hand-back sequence:
-    /// 1. Snapshot `park_gen` before releasing the queue lock.
-    /// 2. Release queue lock and return the semaphore credit so an async worker wakes.
-    /// 3. Park on the condvar until `park_gen` advances (or timeout).
-    /// 4. Re-acquire a semaphore credit and queue lock.
-    #[cfg(test)]
-    fn yield_credit_and_wait<FUnlock, FRel, FWait, FLock>(
-        &self,
-        timeout: std::time::Duration,
-        unlock_queue: FUnlock,
-        release_credit: FRel,
-        wait_credit: FWait,
-        lock_queue: FLock,
-    ) -> bool
-    where
-        FUnlock: FnOnce(),
-        FRel: FnOnce(),
-        FWait: FnOnce(),
-        FLock: FnOnce(),
-    {
-        let seen = self.park_gen();
-        self.yields.fetch_add(1, Ordering::Relaxed);
-        unlock_queue();
-        release_credit();
-        let woke = self.wait_for_change(seen, timeout);
-        wait_credit();
-        lock_queue();
-        woke
-    }
-
-    fn record_yield(&self) {
-        self.yields.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-static WORKER6_GATE: OnceLock<Worker6Gate> = OnceLock::new();
-
-fn worker6_gate() -> &'static Worker6Gate {
-    WORKER6_GATE.get_or_init(Worker6Gate::new)
 }
 
 /// Default-off `VODKA_SUBRENDER_SMART_THREADS=1`: choose recording thread count
@@ -589,7 +532,7 @@ mod tests {
     }
 
     #[test]
-    fn worker6_phase_eligibility_and_wakeup_safety() {
+    fn worker6_phase_eligibility() {
         // Graphics-only phases are eligible; RT BVH (0x0093_cd10) and unknown phases are not.
         assert!(is_graphics_only_phase(0x015b_4aa0, 1));
         assert!(is_graphics_only_phase(0x0125_8ad0, 11));
@@ -598,49 +541,41 @@ mod tests {
         assert!(is_graphics_only_phase(0x004a_db60, 15));
         assert!(!is_graphics_only_phase(0x0093_cd10, 78));
         assert!(!is_graphics_only_phase(0x00f0_8d20, 76));
+        assert!(!is_graphics_only_phase(0x0111_c540, 76));
+    }
 
-        // Picks head when graphics-only, skips unsafe head to find later eligible phase,
-        // and yields when only unsafe phases are queued.
-        assert_eq!(pick_for_worker6(&[(0x015b_4aa0, 1), (0x0093_cd10, 78)]), Worker6Pick::EligibleAt(0));
-        assert_eq!(pick_for_worker6(&[(0x0093_cd10, 78), (0x0111_c540, 25)]), Worker6Pick::EligibleAt(1));
+    #[test]
+    fn worker6_retries_ineligible_heads_without_lpt() {
+        use std::cell::Cell;
+
+        let next = Cell::new(0);
+        let handbacks = Cell::new(0);
+        let result = worker6_lock_eligible(
+            || {
+                let index = next.get();
+                assert_eq!(index, handbacks.get());
+                next.set(index + 1);
+                let head = match index {
+                    0 => Worker6Head::Phase { routine: 0x0093_cd10, id: 78 },
+                    1 => Worker6Head::Phase { routine: 0x00f0_8d20, id: 76 },
+                    2 => Worker6Head::Empty,
+                    3 => Worker6Head::Phase { routine: 0x0111_c540, id: 25 },
+                    _ => panic!("eligible head was skipped"),
+                };
+                (index, head)
+            },
+            || handbacks.set(handbacks.get() + 1),
+        );
+        assert_eq!(result, 3);
+        assert_eq!(handbacks.get(), 3);
+    }
+
+    #[test]
+    fn worker6_can_finish_its_wave_without_lpt() {
         assert_eq!(
-            pick_for_worker6(&[(0x0093_cd10, 78), (0x00f0_8d20, 76)]),
-            Worker6Pick::YieldToAsyncWorkers
+            worker6_lock_eligible(|| (7, Worker6Head::WaveEnd), || panic!("yielded the wave sentinel")),
+            7
         );
-        assert_eq!(pick_for_worker6(&[]), Worker6Pick::YieldToAsyncWorkers);
-
-        // Wake-up safety: notification arriving between unlock and wait_for_change
-        // must NOT be lost (immediate return without waiting for timeout).
-        let gate = Worker6Gate::new();
-        let credits = std::sync::Arc::new(AtomicI32::new(0));
-        let credits_rel = std::sync::Arc::clone(&credits);
-        let credits_wait = std::sync::Arc::clone(&credits);
-        let woke = gate.yield_credit_and_wait(
-            std::time::Duration::from_secs(2),
-            || {},
-            || {
-                credits_rel.fetch_add(1, Ordering::SeqCst);
-                // Simulate an async worker claiming the credit and notifying before worker 6 sleeps.
-                gate.notify_work_changed();
-            },
-            || {
-                credits_wait.fetch_sub(1, Ordering::SeqCst);
-            },
-            || {},
-        );
-        assert!(woke, "pre-sleep notification must not be lost");
-        assert_eq!(credits.load(Ordering::SeqCst), 0);
-
-        // Wake-up safety: concurrent async worker waking parked worker 6.
-        let gate2 = std::sync::Arc::new(Worker6Gate::new());
-        let g2_bg = std::sync::Arc::clone(&gate2);
-        let seen = gate2.park_gen();
-        let t = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(15));
-            g2_bg.notify_work_changed();
-        });
-        assert!(gate2.wait_for_change(seen, std::time::Duration::from_secs(2)));
-        t.join().unwrap();
     }
 
     #[test]
@@ -2635,17 +2570,50 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
     let base = LPT_BASE.load(Ordering::Relaxed);
     // SAFETY: `base + 0x4e9b640` is the queue mutex lock function.
     let lock_fn: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + 0x4E9_B640) };
-    let res = lock_fn(mutex);
+    let graphics_only = current_worker_is_no_async();
+    let res = if graphics_only {
+        let unlock: extern "system" fn(usize) = unsafe { std::mem::transmute(base + 0x4E9_B630) };
+        worker6_lock_eligible(
+            || {
+                let res = lock_fn(mutex);
+                // SAFETY: the title mutex protects the ring and task pointers.
+                let head = unsafe {
+                    if ((base + 0x9C3_BE50) as *const u32).read_volatile() == 0 {
+                        Worker6Head::Empty
+                    } else {
+                        let read = ((base + 0x9C3_BE4C) as *const u32).read_volatile() as usize;
+                        let task = ((base + 0x9C3_BA30) as *const usize).add((read + 1) & 127).read();
+                        if task == 0 {
+                            Worker6Head::WaveEnd
+                        } else {
+                            let phase = (task as *const usize).read();
+                            Worker6Head::Phase {
+                                routine: ((phase + 8) as *const usize).read().wrapping_sub(base),
+                                id: ((phase + 0x1C) as *const u32).read(),
+                            }
+                        }
+                    }
+                };
+                (res, head)
+            },
+            || {
+                unlock(mutex);
+                // Return the title credit before backing off so another worker
+                // can drain the head. Reacquire before retrying under the mutex.
+                unsafe { worker6_queue_credit(base, false) };
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                unsafe { worker6_queue_credit(base, true) };
+            },
+        )
+    } else {
+        lock_fn(mutex)
+    };
 
-    if base == 0 || lpt_mode() == LptMode::Off || !CREDIT_HOOKS_READY.load(Ordering::Relaxed) {
+    if lpt_mode() == LptMode::Off || !CREDIT_HOOKS_READY.load(Ordering::Relaxed) {
         return res;
     }
 
-    if ASYNC_6W_ACTIVE.load(Ordering::Relaxed) && !current_worker_is_no_async() {
-        worker6_gate().notify_work_changed();
-    }
-
-    // SAFETY: we exclusively hold `queue_mutex` right before `0x43c42b1` pops `ring[(read_idx + 1) % 128]`.
+    // SAFETY: we hold the queue mutex through the title's pop.
     unsafe {
         let count = ((base + 0x9C3_BE50) as *const u32).read_volatile() as usize;
         let fast = fast_pop_enabled();
@@ -2658,36 +2626,6 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
         let head_ptr = ring.add(slot0).read();
         if head_ptr == 0 {
             return res;
-        }
-
-        if current_worker_is_no_async() {
-            let mut seg = Vec::with_capacity(count.min(32));
-            for j in 0..count {
-                let ptr = ring.add((read_idx + 1 + j) & 127).read();
-                if ptr == 0 {
-                    break;
-                }
-                let phase = (ptr as *const usize).read();
-                let fn_ptr = ((phase + 0x08) as *const usize).read();
-                let pid = ((phase + 0x1C) as *const u32).read();
-                seg.push((fn_ptr.wrapping_sub(base), pid));
-            }
-            match pick_for_worker6(&seg) {
-                Worker6Pick::EligibleAt(0) => return res,
-                Worker6Pick::EligibleAt(j) => {
-                    let chosen = ring.add((read_idx + 1 + j) & 127).read();
-                    for k in (1..=j).rev() {
-                        let prev = ring.add((read_idx + k) & 127).read();
-                        ring.add((read_idx + 1 + k) & 127).write(prev);
-                    }
-                    ring.add(slot0).write(chosen);
-                    return res;
-                }
-                Worker6Pick::YieldToAsyncWorkers => {
-                    worker6_gate().record_yield();
-                    return res;
-                }
-            }
         }
 
         let pop_idx = LPT_WAVE_POPS.fetch_add(1, Ordering::Relaxed);
@@ -2703,7 +2641,7 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
                 return res;
             }
             PopCredit::Fifo => return res,
-            PopCredit::MayHoist if !lpt_dynamic_pop_enabled() => return res,
+            PopCredit::MayHoist if graphics_only || !lpt_dynamic_pop_enabled() => return res,
             PopCredit::MayHoist => {}
         }
 
@@ -4263,10 +4201,22 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
 }
 
 /// Installs the Dynamic LPT scheduler, 4-way Lighting split, P11 split, and
+fn install_worker_pop_hook(base: usize) -> bool {
+    LPT_BASE.store(base, Ordering::Release);
+    // SAFETY: callers verify the retail image before patching.
+    match unsafe { install_sites(base, &[(SITE_POP_LOCK, SiteHook::Call(lpt_worker_lock_and_pick as *const () as usize))]) } {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("subrender: worker pop-lock hook not placed: {e}");
+            false
+        }
+    }
+}
+
 /// RT P78 / Lighting priority boost on retail `1.0.2.1`. Every feature group
 /// pre-verifies all its byte signatures before patching any site and fails
 /// closed cleanly on any mismatch.
-fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: usize) {
+fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: usize, pop_hook_ready: bool) {
     if !is_retail_1_0_2_1(blake3_hex, s.run_phases) {
         tracing::info!("subrender LPT/splits: skipping (build is not byte-verified retail 1.0.2.1)");
         return;
@@ -4338,10 +4288,7 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
         }
 
         if lpt_wave_ok {
-            match install_sites(base, &[(SITE_POP_LOCK, call(lpt_worker_lock_and_pick as *const () as usize))]) {
-                Ok(()) => CREDIT_HOOKS_READY.store(true, Ordering::Release),
-                Err(e) => tracing::warn!("subrender LPT: worker pop-lock hook not placed: {e}"),
-            }
+            CREDIT_HOOKS_READY.store(pop_hook_ready || install_worker_pop_hook(base), Ordering::Release);
         }
 
         // 3. Phase splitting prerequisites: `run_phases` detour, `lpt_exec_task`
@@ -4807,7 +4754,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
     let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else {
-        install_lpt_scheduler(blake3_hex, s, base, BUILT);
+        install_lpt_scheduler(blake3_hex, s, base, BUILT, false);
         return;
     };
     let added = &s.added[..threads - BUILT];
@@ -4868,15 +4815,24 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         AsyncComputeMode::Off
     };
 
+    let mut async_mode = async_mode;
+    let pop_hook_ready = async_mode == AsyncComputeMode::SixWorkerFiveAsync
+        && is_retail_1_0_2_1(blake3_hex, s.run_phases)
+        && install_worker_pop_hook(base);
+    if async_mode == AsyncComputeMode::SixWorkerFiveAsync && !pop_hook_ready {
+        tracing::warn!("recording threads: worker 6 eligibility hook unavailable, keeping async compute off");
+        async_mode = AsyncComputeMode::Off;
+    }
+
     match place(s, base, tls, threads, async_mode) {
         Ok(replayed) => {
-            ASYNC_6W_ACTIVE.store(async_mode == AsyncComputeMode::SixWorkerFiveAsync, Ordering::Release);
             if async_mode == AsyncComputeMode::SixWorkerFiveAsync {
                 ASYNC_6W_TLS_INDEX.store(tls, Ordering::Relaxed);
                 TITLE_INDEX_AT.store(s.index_at, Ordering::Relaxed);
                 TITLE_ADDED_FIRST.store(s.added[0], Ordering::Relaxed);
+                ASYNC_6W_ACTIVE.store(true, Ordering::Release);
             }
-            install_lpt_scheduler(blake3_hex, s, base, threads);
+            install_lpt_scheduler(blake3_hex, s, base, threads, pop_hook_ready);
             let async_state = match async_mode {
                 AsyncComputeMode::Off => "off",
                 AsyncComputeMode::Full => "on (VODKA_ASYNC_8W=1)",
