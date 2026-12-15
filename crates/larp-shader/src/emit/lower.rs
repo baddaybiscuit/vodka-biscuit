@@ -3204,9 +3204,38 @@ fn user_zero_wanted(stage: HwStage) -> bool {
     user_zero_for(host_nvidia(), stage)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SCOPED_USER_ZERO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `VODKA_SCOPED_USER_ZERO=1` is enabled (default off): restricts
+/// NVIDIA's `USER_ZERO` dynamic cbuffer indexing workaround (LarpCity #2811)
+/// from all graphics stages (`stage != Cs`) to pixel shaders only (`stage == Ps`),
+/// allowing VS, MS, and GS to use direct constant-buffer row indexing.
+fn scoped_user_zero() -> bool {
+    #[cfg(test)]
+    if let Some(scoped) = TEST_SCOPED_USER_ZERO.get() {
+        return scoped;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VODKA_SCOPED_USER_ZERO").is_some_and(|v| v == "1"))
+}
+
 /// [`user_zero_wanted`] on a host that is NVIDIA's (`nvidia`) or not.
 fn user_zero_for(nvidia: bool, stage: HwStage) -> bool {
-    nvidia && stage != HwStage::Cs
+    user_zero_for_scoped(nvidia, stage, scoped_user_zero())
+}
+
+fn user_zero_for_scoped(nvidia: bool, stage: HwStage, scoped: bool) -> bool {
+    if !nvidia {
+        return false;
+    }
+    if scoped {
+        stage == HwStage::Ps
+    } else {
+        stage != HwStage::Cs
+    }
 }
 
 #[cfg(test)]
@@ -17550,15 +17579,54 @@ pub(super) mod int_image_load_tests {
 
 #[cfg(test)]
 mod user_zero_tests {
-    use super::user_zero_for;
+    use super::{TEST_SCOPED_USER_ZERO, scoped_user_zero, user_zero_for, user_zero_for_scoped};
     use crate::native::HwStage;
 
     #[test]
     fn only_nvidia_graphics_stages_add_the_host_zero() {
         assert!(user_zero_for(true, HwStage::Ps));
         assert!(user_zero_for(true, HwStage::Vs));
+        assert!(user_zero_for(true, HwStage::Ms));
+        assert!(user_zero_for(true, HwStage::Gs));
         assert!(!user_zero_for(true, HwStage::Cs));
         assert!(!user_zero_for(false, HwStage::Ps));
+    }
+
+    #[test]
+    fn scoped_user_zero_defaults_off_and_is_in_switches() {
+        assert!(crate::SWITCHES.contains(&"VODKA_SCOPED_USER_ZERO"));
+        assert!(!scoped_user_zero(), "VODKA_SCOPED_USER_ZERO must default off");
+    }
+
+    #[test]
+    fn scoped_user_zero_restricts_to_pixel_stage_only() {
+        // Direct helper check
+        assert!(user_zero_for_scoped(true, HwStage::Ps, true));
+        assert!(!user_zero_for_scoped(true, HwStage::Vs, true));
+        assert!(!user_zero_for_scoped(true, HwStage::Ms, true));
+        assert!(!user_zero_for_scoped(true, HwStage::Gs, true));
+        assert!(!user_zero_for_scoped(true, HwStage::Ls, true));
+        assert!(!user_zero_for_scoped(true, HwStage::Hs, true));
+        assert!(!user_zero_for_scoped(true, HwStage::Es, true));
+        assert!(!user_zero_for_scoped(true, HwStage::Cs, true));
+        assert!(!user_zero_for_scoped(false, HwStage::Ps, true));
+
+        // Thread-local switch override check through user_zero_for
+        let prev = TEST_SCOPED_USER_ZERO.replace(Some(true));
+        let ps = user_zero_for(true, HwStage::Ps);
+        let vs = user_zero_for(true, HwStage::Vs);
+        let ms = user_zero_for(true, HwStage::Ms);
+        let gs = user_zero_for(true, HwStage::Gs);
+        let cs = user_zero_for(true, HwStage::Cs);
+        let non_nv_ps = user_zero_for(false, HwStage::Ps);
+        TEST_SCOPED_USER_ZERO.set(prev);
+
+        assert!(ps, "PS must keep USER_ZERO when VODKA_SCOPED_USER_ZERO=1");
+        assert!(!vs, "VS must use direct cbuffer indexing when VODKA_SCOPED_USER_ZERO=1");
+        assert!(!ms, "MS must use direct cbuffer indexing when VODKA_SCOPED_USER_ZERO=1");
+        assert!(!gs, "GS must use direct cbuffer indexing when VODKA_SCOPED_USER_ZERO=1");
+        assert!(!cs, "CS must not use USER_ZERO");
+        assert!(!non_nv_ps, "non-NVIDIA PS must not use USER_ZERO");
     }
 }
 
