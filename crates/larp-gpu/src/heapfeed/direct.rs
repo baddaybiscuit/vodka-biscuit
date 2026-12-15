@@ -59,17 +59,37 @@ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Orderin
 /// size from address 0.
 const SPAN: usize = 64 << 10;
 
+/// Stripe size when `VODKA_HEAP_DIRECT_V2=1` is active (4 KiB): shrinks false
+/// stripe contention for bump-allocated writes.
+const V2_SPAN: usize = 4 << 10;
+
+fn parse_bool_env(val: &str) -> bool {
+    let v = val.trim();
+    v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+}
+
 /// `LARP_HEAP_DIRECT=1` (opt-in, default off): whether the fed heap is requested
 /// in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Hosts without GPU
 /// upload heaps fall back to the copy queue regardless. Read once.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_HEAP_DIRECT").is_ok_and(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-        })
-    })
+    *ON.get_or_init(|| std::env::var("LARP_HEAP_DIRECT").is_ok_and(|v| parse_bool_env(&v)))
+}
+
+/// `VODKA_HEAP_DIRECT_V2=1` (opt-in, default off; composes with `LARP_HEAP_DIRECT=1`):
+/// enables conflict-guarded `Feed::put_direct`, 4 KiB stripes, lock-free write-order
+/// tickets, and late `heapfeed::cut` immediately before `send_groups`. Read once.
+pub(crate) fn v2_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VODKA_HEAP_DIRECT_V2").is_ok_and(|v| parse_bool_env(&v)))
+}
+
+pub(crate) fn span_for_v2(v2: bool) -> usize {
+    if v2 { V2_SPAN } else { SPAN }
+}
+
+fn active_span() -> usize {
+    span_for_v2(v2_enabled())
 }
 
 /// Whether the fed heap may be made in CPU-mapped card memory: requires
@@ -101,30 +121,40 @@ enum Verdict {
 
 /// The two marks of every stripe of the heap.
 struct Marks {
+    span_shift: u32,
     copy: Box<[AtomicU64]>,
     direct: Box<[AtomicU64]>,
 }
 
-fn stripes_of(from: usize, to: usize) -> std::ops::RangeInclusive<usize> {
-    from / SPAN..=(to - 1) / SPAN
-}
-
 impl Marks {
-    /// For a heap of `heap_len` bytes whose first fill is queued: every
-    /// stripe waits for its cut.
-    fn new(heap_len: usize) -> Marks {
-        let stripes = heap_len.div_ceil(SPAN);
+    #[inline]
+    fn stripes_of(&self, from: usize, to: usize) -> std::ops::RangeInclusive<usize> {
+        (from >> self.span_shift)..=((to - 1) >> self.span_shift)
+    }
+
+    /// For a heap of `heap_len` bytes with explicit power-of-two `span` bytes
+    /// per stripe, whose first fill is queued: every stripe waits for its cut.
+    fn with_span(heap_len: usize, span: usize) -> Marks {
+        debug_assert!(span.is_power_of_two());
+        let stripes = heap_len.div_ceil(span);
         Marks {
+            span_shift: span.trailing_zeros(),
             copy: (0..stripes).map(|_| AtomicU64::new(PENDING)).collect(),
             direct: (0..stripes).map(|_| AtomicU64::new(0)).collect(),
         }
+    }
+
+    /// For a heap of `heap_len` bytes whose first fill is queued: every
+    /// stripe waits for its cut.
+    fn new(heap_len: usize) -> Marks {
+        Self::with_span(heap_len, active_span())
     }
 
     /// Heap offsets `[from, to)` (`from < to`) against submissions cut up to
     /// `cut` and finished up to `finished`.
     fn check(&self, from: usize, to: usize, finished: u64, cut: u64) -> Verdict {
         let mut verdict = Verdict::InPlace;
-        for s in stripes_of(from, to) {
+        for s in self.stripes_of(from, to) {
             let (Some(c), Some(d)) = (self.copy.get(s), self.direct.get(s)) else { return Verdict::CopyPending };
             let (c, d) = (c.load(Relaxed), d.load(Relaxed));
             if !may_write(c, d, finished, cut) {
@@ -140,7 +170,7 @@ impl Marks {
     /// `[from, to)` written in place with submissions up to `cut` cut: the
     /// next one is the first to see it.
     fn wrote(&self, from: usize, to: usize, cut: u64) {
-        for s in stripes_of(from, to) {
+        for s in self.stripes_of(from, to) {
             if let Some(d) = self.direct.get(s) {
                 d.fetch_max(cut + 1, Relaxed);
             }
@@ -149,7 +179,7 @@ impl Marks {
 
     /// `[from, to)` queued for a copy: pending until a cut takes it.
     fn queued(&self, from: usize, to: usize) {
-        for s in stripes_of(from, to) {
+        for s in self.stripes_of(from, to) {
             if let Some(c) = self.copy.get(s) {
                 c.store(PENDING, Relaxed);
             }
@@ -161,7 +191,7 @@ impl Marks {
     /// under its lock), so each stripe's newest copy is among them.
     fn sent(&self, ranges: impl Iterator<Item = (u64, u64)>, number: u64) {
         for (at, len) in ranges.filter(|&(_, len)| len > 0) {
-            for s in stripes_of(at as usize, (at + len) as usize) {
+            for s in self.stripes_of(at as usize, (at + len) as usize) {
                 if let Some(c) = self.copy.get(s) {
                     c.store(number, Relaxed);
                 }
@@ -192,6 +222,80 @@ static EXECUTED: AtomicU64 = AtomicU64::new(0);
 /// and released after the bytes land and drain; never the reverse order
 /// (the feed's lock is never acquired while this is held).
 static WRITE_ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Lock-free FIFO ticket queue for `VODKA_HEAP_DIRECT_V2=1`: tickets are
+/// reserved with a single atomic increment under `FEED` (never blocking while
+/// holding `FEED`) and waited on outside `FEED`.
+pub(crate) struct WriteTicketQueue {
+    next: AtomicU64,
+    serving: AtomicU64,
+}
+
+impl WriteTicketQueue {
+    pub(crate) const fn new() -> Self {
+        Self {
+            next: AtomicU64::new(0),
+            serving: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take(&self) -> u64 {
+        self.next.fetch_add(1, Relaxed)
+    }
+
+    pub(crate) fn wait(&self, ticket: u64) {
+        if self.serving.load(Acquire) == ticket {
+            return;
+        }
+        for _ in 0..2_000 {
+            if self.serving.load(Acquire) == ticket {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+        let mut yields = 0u32;
+        while self.serving.load(Acquire) != ticket {
+            if yields < 256 {
+                yields += 1;
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn release(&self, ticket: u64) {
+        self.serving.store(ticket + 1, Release);
+    }
+}
+
+static WRITE_TICKETS: WriteTicketQueue = WriteTicketQueue::new();
+
+pub(super) enum WriteOrder {
+    Mutex(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>),
+    Ticket(u64),
+}
+
+pub(super) struct WriteOrderActive(Option<WriteOrder>);
+
+impl WriteOrder {
+    pub(super) fn wait(self) -> WriteOrderActive {
+        if let WriteOrder::Ticket(ticket) = self {
+            WRITE_TICKETS.wait(ticket);
+        }
+        WriteOrderActive(Some(self))
+    }
+}
+
+impl Drop for WriteOrderActive {
+    fn drop(&mut self) {
+        if let Some(WriteOrder::Ticket(ticket)) = self.0.take() {
+            WRITE_TICKETS.release(ticket);
+        }
+    }
+}
 
 /// Raised at each cut, under the feed's lock; writes in place decided under
 /// it are counted in [`WRITING`] by its parity until their bytes are written.
@@ -333,8 +437,12 @@ pub(super) fn bump_epoch_locked() -> u64 {
 /// The card-buffer memcpy order of writes decided in place (P1, #5707):
 /// take while the feed's lock is still held, hold across the bytes landing
 /// and draining. Never acquire the feed's lock while this is held.
-pub(super) fn write_order() -> std::sync::MutexGuard<'static, ()> {
-    WRITE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
+pub(super) fn write_order() -> WriteOrder {
+    if v2_enabled() {
+        WriteOrder::Ticket(WRITE_TICKETS.take())
+    } else {
+        WriteOrder::Mutex(WRITE_ORDER.lock().unwrap_or_else(|e| e.into_inner()))
+    }
 }
 
 /// Waits until the writes in place of `epoch` (decided before its cut) have
@@ -544,5 +652,72 @@ mod tests {
         // Leave no trace: close the second cut's window again.
         super::executed(super::CUT.load(Relaxed));
         assert!(!super::post_cut());
+    }
+
+    #[test]
+    fn v2_env_parsing_and_span_selection() {
+        assert!(super::parse_bool_env("1"));
+        assert!(super::parse_bool_env(" 1 "));
+        assert!(super::parse_bool_env("true"));
+        assert!(super::parse_bool_env("TRUE"));
+        assert!(super::parse_bool_env("on"));
+        assert!(super::parse_bool_env("ON"));
+        assert!(!super::parse_bool_env("0"));
+        assert!(!super::parse_bool_env("false"));
+        assert!(!super::parse_bool_env("off"));
+        assert!(!super::parse_bool_env(""));
+        assert_eq!(super::span_for_v2(false), 64 << 10);
+        assert_eq!(super::span_for_v2(true), 4 << 10);
+    }
+
+    #[test]
+    fn v2_four_kib_stripes_eliminate_false_contention() {
+        let legacy = Marks::with_span(SPAN, SPAN);
+        let v2 = Marks::with_span(SPAN, super::V2_SPAN);
+        legacy.sent([(0, SPAN as u64)].into_iter(), 1);
+        v2.sent([(0, SPAN as u64)].into_iter(), 1);
+        // Write at offset 0..256 under cut 7 (seen by submission 8).
+        legacy.wrote(0, 256, 7);
+        v2.wrote(0, 256, 7);
+        // While submission 8 is in flight (finished=7, cut=8), a bump-allocated
+        // write at 4 KiB..4 KiB+256 false-shares the 64 KiB stripe in legacy
+        // mode, but is completely independent in 4 KiB v2 mode.
+        assert_eq!(legacy.check(4096, 4096 + 256, 7, 8), Verdict::InFlight);
+        assert_eq!(v2.check(4096, 4096 + 256, 7, 8), Verdict::InPlace);
+        // Same 4 KiB stripe still properly reports InFlight.
+        assert_eq!(v2.check(512, 768, 7, 8), Verdict::InFlight);
+        // Queuing a copy at 0..256 poisons only stripe 0 in v2, not stripe 1.
+        v2.queued(0, 256);
+        assert_eq!(v2.check(0, 256, 8, 8), Verdict::CopyPending);
+        assert_eq!(v2.check(4096, 4096 + 256, 8, 8), Verdict::InPlace);
+    }
+
+    #[test]
+    fn write_ticket_queue_preserves_strict_fifo_order() {
+        use std::sync::{Arc, Mutex};
+        let queue = Arc::new(super::WriteTicketQueue::new());
+        let order = Arc::new(Mutex::new(Vec::<u64>::new()));
+        // Reserve 4 tickets up front (simulating non-blocking acquisition under FEED lock).
+        let t0 = queue.take();
+        let t1 = queue.take();
+        let t2 = queue.take();
+        let t3 = queue.take();
+        assert_eq!((t0, t1, t2, t3), (0, 1, 2, 3));
+        std::thread::scope(|s| {
+            // Spawn threads in reverse ticket order so later tickets arrive at `wait` first.
+            for t in [t3, t2, t1, t0] {
+                let q = Arc::clone(&queue);
+                let out = Arc::clone(&order);
+                s.spawn(move || {
+                    if t == 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                    q.wait(t);
+                    out.lock().unwrap().push(t);
+                    q.release(t);
+                });
+            }
+        });
+        assert_eq!(*order.lock().unwrap(), vec![0, 1, 2, 3]);
     }
 }

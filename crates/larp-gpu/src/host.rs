@@ -11744,10 +11744,19 @@ impl Host {
         // `LARP_HEAP_DIRECT` / `LARP_OBJECT_DIRECT`: past the last take of
         // queued heap copies and object uploads, cut this submission so writes
         // in place decided before it land before the GPU sees it.
-        crate::heapfeed::cut(this_submission);
-        // P0: `EXECUTED` must reach this cut on every path past it; fired
-        // after the execute below, with the drop as backstop.
-        let mut cut_executed = CutExecuted::executed(this_submission);
+        // Under `VODKA_HEAP_DIRECT_V2=1`, defer the cut until immediately
+        // before `send_groups` so `post_cut()` stays closed across
+        // `signal_copies`, `sparse::send`, `poolheap::send`, `card_before`,
+        // `tail.close`, `Touch::of`, and `graphics_lists`/`compute_lists`.
+        let late_direct_cut = crate::heapfeed::direct_v2_enabled();
+        let mut cut_executed = if late_direct_cut {
+            None
+        } else {
+            crate::heapfeed::cut(this_submission);
+            // P0: `EXECUTED` must reach this cut on every path past it; fired
+            // after the execute below, with the drop as backstop.
+            Some(CutExecuted::executed(this_submission))
+        };
         // Signal after the copy uploads so the fence can complete during
         // tile mapping and the rest of submission preparation.
         self.signal_copies();
@@ -11816,6 +11825,10 @@ impl Host {
         } else {
             None
         };
+        if late_direct_cut {
+            crate::heapfeed::cut(this_submission);
+            cut_executed = Some(CutExecuted::executed(this_submission));
+        }
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
@@ -11845,7 +11858,9 @@ impl Host {
                 self.behind_copies(queue);
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
-            cut_executed.fire();
+            if let Some(ref mut cut_executed) = cut_executed {
+                cut_executed.fire();
+            }
             self.card_sent(queue);
             lists.clear();
             SUBMIT_LISTS.set(lists);
@@ -12027,7 +12042,9 @@ impl Host {
             }
             let _ = (i, started);
         }
-        cut_executed.fire();
+        if let Some(ref mut cut_executed) = cut_executed {
+            cut_executed.fire();
+        }
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::Release);
         let gpu = prepared.elapsed();

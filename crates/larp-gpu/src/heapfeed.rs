@@ -82,6 +82,37 @@ fn track_heap_cuts(requested: bool, heap: &OnceLock<Arc<Shadow>>) -> bool {
     requested && heap.get().is_none_or(|shadow| shadow.fed_mapping().is_some())
 }
 
+/// Whether `VODKA_HEAP_DIRECT_V2=1` is active (default off).
+pub(crate) fn direct_v2_enabled() -> bool {
+    direct::v2_enabled()
+}
+
+/// Whether `Feed::put_direct` must flush `pending_small` before checking
+/// `direct::may` for `[rel_from, rel_to)`.
+///
+/// Under `VODKA_HEAP_DIRECT_V2=1`, only flush when a buffered small write
+/// overlaps or lies within `gap` (`coalesce_gap()`) of `[rel_from, rel_to)`,
+/// so non-conflicting direct writes do not shatter small-write coalescing or
+/// poison unrelated stripes with `PENDING`.
+#[inline]
+fn should_flush_pending_for_direct(
+    v2: bool,
+    pending: &[SmallWrite],
+    min_at: u64,
+    max_end: u64,
+    rel_from: u64,
+    rel_to: u64,
+    gap: u64,
+) -> bool {
+    if pending.is_empty() {
+        return false;
+    }
+    if !v2 {
+        return true;
+    }
+    pending_conflicts(pending, min_at, max_end, rel_from, rel_to, gap)
+}
+
 /// `Host::submit`, under the submission lock, right after its last take of
 /// the queued copies ([`send`]) and of the buffer objects' uploads
 /// (`crate::shadow::owned_sends`): host submission `number` is cut, and a
@@ -1194,8 +1225,22 @@ impl Feed {
             return Ok(false);
         }
         // Buffered small writes hold older bytes: queue them first (marked
-        // pending, so `may` below holds the stripe if they overlap).
-        self.flush_pending(made)?;
+        // pending, so `may` below holds the stripe if they overlap). Under
+        // `VODKA_HEAP_DIRECT_V2=1`, only flush when a buffered small write
+        // overlaps or lies within `coalesce_gap()` of `[rel_from, rel_to)`.
+        let rel_from = (from - start) as u64;
+        let rel_to = (to - start) as u64;
+        if should_flush_pending_for_direct(
+            direct::v2_enabled(),
+            &self.pending_small,
+            self.pending_min_at,
+            self.pending_max_end,
+            rel_from,
+            rel_to,
+            coalesce_gap(),
+        ) {
+            self.flush_pending(made)?;
+        }
         if !direct::may(from - start, to - start) {
             return Ok(false);
         }
@@ -2369,11 +2414,12 @@ pub fn written(address: usize, len: usize, event: Event) {
         // `LARP_HEAP_DIRECT`: the bytes taken in place, with no feed lock
         // held but serialized against each other in announcement order.
         if let Some((order, direct_epoch)) = direct {
+            let active = order.wait();
             for &(from, dst, len) in &in_place {
                 take(from, dst, len);
             }
             direct::written(direct_epoch, in_place.len());
-            drop(order);
+            drop(active);
             in_place.clear();
         }
         // Made for a range that came out otherwise: dropped unlocked.
@@ -5038,5 +5084,27 @@ mod tests {
         let mut multi = vec![(10, 1), (30, 3)];
         merge_in_seq(&mut multi, [vec![(20, 2)], vec![(5, 0), (25, 4)]], |x| x.0);
         assert_eq!(multi, [(5, 0), (10, 1), (20, 2), (25, 4), (30, 3)]);
+    }
+
+    #[test]
+    fn put_direct_v2_only_flushes_conflicting_pending_small() {
+        let pending = vec![SmallWrite { at: 1000, len: 64, scratch_off: 0 }];
+        let min_at = 1000;
+        let max_end = 1064;
+        let gap = 256;
+
+        // Legacy mode (v2 = false) flushes unconditionally when non-empty.
+        assert!(should_flush_pending_for_direct(false, &pending, min_at, max_end, 100_000, 100_064, gap));
+        assert!(!should_flush_pending_for_direct(false, &[], u64::MAX, 0, 100_000, 100_064, gap));
+
+        // V2 mode (v2 = true) skips flushing for disjoint ranges beyond `gap`.
+        assert!(!should_flush_pending_for_direct(true, &pending, min_at, max_end, 100_000, 100_064, gap));
+        assert!(!should_flush_pending_for_direct(true, &pending, min_at, max_end, 0, 500, gap));
+
+        // V2 mode flushes when overlapping or within `gap` (so a later coalesced
+        // block can never bridge across the direct write).
+        assert!(should_flush_pending_for_direct(true, &pending, min_at, max_end, 1020, 1040, gap));
+        assert!(should_flush_pending_for_direct(true, &pending, min_at, max_end, 1064 + 128, 1064 + 192, gap));
+        assert!(should_flush_pending_for_direct(true, &pending, min_at, max_end, 1000 - 128, 1000 - 64, gap));
     }
 }
