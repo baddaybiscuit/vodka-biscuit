@@ -52,8 +52,8 @@
 //! uses an `SFENCE` on x86-64 (cheaper than a full `SeqCst` fence); other
 //! architectures keep the `SeqCst` fence.
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release, Ordering::SeqCst};
 
 /// Bytes of a stripe: the heap's title range is cut into stripes of this
 /// size from address 0.
@@ -226,9 +226,17 @@ static WRITE_ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Lock-free FIFO ticket queue for `VODKA_HEAP_DIRECT_V2=1`: tickets are
 /// reserved with a single atomic increment under `FEED` (never blocking while
 /// holding `FEED`) and waited on outside `FEED`.
+///
+/// Fast path (uncontended or brief contention): atomic load + short spin/yield,
+/// zero syscalls. Slow path (e.g. ticket holder preempted): blocks on a
+/// `Condvar` and is woken immediately by `release()` instead of polling with
+/// `thread::sleep(1ms)` (which caused 100-450ms serial sleep convoys on Windows).
 pub(crate) struct WriteTicketQueue {
     next: AtomicU64,
     serving: AtomicU64,
+    waiters: AtomicU32,
+    slow_mu: Mutex<()>,
+    slow_cv: Condvar,
 }
 
 impl WriteTicketQueue {
@@ -236,6 +244,9 @@ impl WriteTicketQueue {
         Self {
             next: AtomicU64::new(0),
             serving: AtomicU64::new(0),
+            waiters: AtomicU32::new(0),
+            slow_mu: Mutex::new(()),
+            slow_cv: Condvar::new(),
         }
     }
 
@@ -254,20 +265,28 @@ impl WriteTicketQueue {
             }
             std::hint::spin_loop();
         }
-        let mut yields = 0u32;
-        while self.serving.load(Acquire) != ticket {
-            if yields < 256 {
-                yields += 1;
-                std::thread::yield_now();
-            } else {
-                std::thread::sleep(std::time::Duration::from_millis(1));
+        for _ in 0..16 {
+            if self.serving.load(Acquire) == ticket {
+                return;
             }
+            std::thread::yield_now();
         }
+        let mut guard = self.slow_mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.waiters.fetch_add(1, SeqCst);
+        while self.serving.load(Acquire) != ticket {
+            guard = self.slow_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        self.waiters.fetch_sub(1, Relaxed);
     }
 
     #[inline]
     pub(crate) fn release(&self, ticket: u64) {
         self.serving.store(ticket + 1, Release);
+        std::sync::atomic::fence(SeqCst);
+        if self.waiters.load(Relaxed) != 0 {
+            let _guard = self.slow_mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.slow_cv.notify_all();
+        }
     }
 }
 
@@ -719,5 +738,47 @@ mod tests {
             }
         });
         assert_eq!(*order.lock().unwrap(), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn write_ticket_queue_wakes_convoy_without_serial_sleep_stall() {
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        const N: usize = 16;
+        let queue = Arc::new(super::WriteTicketQueue::new());
+        let order = Arc::new(Mutex::new(Vec::<u64>::with_capacity(N)));
+        let tickets: Vec<u64> = (0..N).map(|_| queue.take()).collect();
+        let released_t0 = Arc::new(Mutex::new(None::<Instant>));
+
+        std::thread::scope(|s| {
+            // Spawn waiters in reverse order so tickets 1..N all park on the
+            // slow path while ticket 0 is held for 20ms.
+            for &t in tickets.iter().rev() {
+                let q = Arc::clone(&queue);
+                let out = Arc::clone(&order);
+                let rel = Arc::clone(&released_t0);
+                s.spawn(move || {
+                    if t == 0 {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    q.wait(t);
+                    out.lock().unwrap().push(t);
+                    if t == 0 {
+                        *rel.lock().unwrap() = Some(Instant::now());
+                    }
+                    q.release(t);
+                });
+            }
+        });
+
+        let drain_time = released_t0.lock().unwrap().expect("ticket 0 ran").elapsed();
+        assert_eq!(*order.lock().unwrap(), tickets);
+        // With Condvar wakeup, 15 parked waiters drain in a few milliseconds
+        // rather than 15 * 1..15.6ms serial sleeps.
+        assert!(
+            drain_time < Duration::from_millis(80),
+            "convoy drain took {drain_time:?}, expected immediate wakeup"
+        );
     }
 }
