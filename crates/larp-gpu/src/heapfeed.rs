@@ -60,8 +60,12 @@ use crate::host::{CopyClass, CopyUp};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
-/// `LARP_HEAP_DIRECT=1` (opt-in, default off): announcements written in place.
+/// `LARP_HEAP_DIRECT`: write announcements in place on supported hosts.
 mod direct;
+
+// Most announcements cover a single range. Spill only when the card's
+// own ranges split a write into more than four pieces.
+type InPlace = smallvec::SmallVec<[(usize, *mut u8, usize); 4]>;
 
 /// `LARP_HEAP_DIRECT`: whether the fed heap is asked for in card memory the
 /// CPU maps ([`direct`]).
@@ -884,7 +888,26 @@ static COUNTS: [AtomicU64; 2 * EVENTS + 6] = [const { AtomicU64::new(0) }; 2 * E
 const REFUSED: usize = 2 * EVENTS;
 const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
+#[cfg(feature = "diagnostics")]
 const HELD_US: usize = 2 * EVENTS + 5;
+
+/// Keep clock reads and the timing counter out of both hot lock paths
+/// unless diagnostics are built in.
+struct FeedTimer(#[cfg(feature = "diagnostics")] std::time::Instant);
+
+impl FeedTimer {
+    fn start() -> Self {
+        Self(
+            #[cfg(feature = "diagnostics")]
+            std::time::Instant::now(),
+        )
+    }
+
+    fn finish(self) {
+        #[cfg(feature = "diagnostics")]
+        count(HELD_US, self.0.elapsed().as_micros() as u64);
+    }
+}
 
 fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
@@ -1219,7 +1242,7 @@ impl Feed {
         from: usize,
         to: usize,
         made: &mut Option<Made>,
-        later: &mut Vec<(usize, *mut u8, usize)>,
+        later: &mut InPlace,
     ) -> Result<bool, Want> {
         if self.direct == 0 {
             return Ok(false);
@@ -2151,7 +2174,7 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
             }
             tracing::info!(
                 mapped_fill = filled,
-                "the fed graphics heap in card memory the CPU maps (LARP_HEAP_DIRECT=1)"
+                "the fed graphics heap in card memory the CPU maps (LARP_HEAP_DIRECT)"
             );
         }
         // (Before the range: a caller that finds the range finds the copy.)
@@ -2179,6 +2202,28 @@ pub(crate) fn holding(start: u64, len: u64) -> Option<Arc<Shadow>> {
 pub(crate) fn holds(at: u64, len: u64) -> bool {
     let end = RANGE[1].load(Ordering::Acquire);
     end != 0 && at >= RANGE[0].load(Ordering::Acquire) && at.saturating_add(len) <= end
+}
+
+/// Frame heaps 4 and 5 are GPU-written. Until the first flip publishes their
+/// ranges, a nonempty read must use the card's copy of the fed heap.
+pub(crate) fn touches_cards_own(at: u64, len: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
+    if !CARDS_OWN_ANY.load(Ordering::Acquire) {
+        return true;
+    }
+    cards_own_mine(|own| touches_card_ranges(at, len, own.unwrap_or_default()))
+}
+
+fn touches_card_ranges(at: u64, len: u64, ranges: &[(usize, usize)]) -> bool {
+    let (Ok(from), Ok(len)) = (usize::try_from(at), usize::try_from(len)) else {
+        return true;
+    };
+    let Some(to) = from.checked_add(len) else {
+        return true;
+    };
+    ranges.is_empty() || ranges.iter().any(|&(a, b)| a < to && b > from)
 }
 
 /// The fed heap's copy once its card buffer is made, with no lock: it is
@@ -2344,10 +2389,10 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
     // `LARP_HEAP_DIRECT`: ranges taken for writing in place, written once the lock is let go.
-    let mut in_place: Vec<(usize, *mut u8, usize)> = Vec::new();
+    let mut in_place = InPlace::new();
     loop {
         let mut feed = feed();
-        let held = std::time::Instant::now();
+        let held = FeedTimer::start();
         let Some(heap) = &feed.heap else {
             feed.before_fill = feed.before_fill.wrapping_add(1);
             drop(feed);
@@ -2410,7 +2455,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             Some((direct::write_order(), direct::writing(in_place.len())))
         };
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        held.finish();
         // `LARP_HEAP_DIRECT`: the bytes taken in place, with no feed lock
         // held but serialized against each other in announcement order.
         if let Some((order, direct_epoch)) = direct {
@@ -3395,13 +3440,19 @@ pub(crate) fn line(frames: f64) {
         Event::Layer,
     ]
     .map(e);
+    #[cfg(feature = "diagnostics")]
+    let held = n(c[HELD_US]);
+    #[cfg(feature = "diagnostics")]
+    let timing = format_args!(" the feed's lock held by announcements {held:.0} microseconds;");
+    #[cfg(not(feature = "diagnostics"))]
+    let timing = "";
     tracing::debug!(
         "the fed graphics heap per frame: copies queued (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
          {:.1} ({:.2}), transient releases {:.1} ({:.2}), transient kicks {:.1} ({:.2}), retired transient pages still held at an \
          enqueue {:.1} ({:.2}), the material constants {:.1} \
          ({:.2}), the record pool {:.1} ({:.2}), views' instance lists {:.1} ({:.2}), writes of ours {:.1} ({:.2}); ranges refused in the card's own \
          memory {:.2} ({:.3} MB), dropped before \
-         the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {:.0} microseconds; reads of \
+         the card buffer was made {:.2} ({:.3} MB);{timing} reads of \
          title memory that faulted {:.2}",
         w.0,
         w.1,
@@ -3425,7 +3476,6 @@ pub(crate) fn line(frames: f64) {
         mb(c[REFUSED + 1]),
         n(c[DROPPED]),
         mb(c[DROPPED + 1]),
-        n(c[HELD_US]),
         n(c[FAULTED]),
     );
     lie_line(frames);
@@ -3533,12 +3583,12 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     let mut made = None;
     let (mut guard, held) = loop {
         let mut guard = feed();
-        let held = std::time::Instant::now();
+        let held = FeedTimer::start();
         let Err(want) = guard.flush_pending(&mut made) else {
             break (guard, held);
         };
         drop(guard);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        held.finish();
         drop(made.take());
         match want.make() {
             Some(upload) => made = Some(upload),
@@ -3546,7 +3596,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
                 no_upload_memory();
                 // Leave the unflushed writes buffered for the next drain.
                 let guard = feed();
-                break (guard, std::time::Instant::now());
+                break (guard, FeedTimer::start());
             }
         }
     };
@@ -3561,7 +3611,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         (heap.start, heap.shadow.buffer.clone())
     });
     drop(guard);
-    count(HELD_US, held.elapsed().as_micros() as u64);
+    held.finish();
     let Some((heap_start, buffer)) = heap_info else {
         drop(sc);
         drop(made);
@@ -4283,6 +4333,26 @@ mod coalesce_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn card_reads_before_the_first_flip_are_conservative_except_for_empty_reads() {
+        assert!(!touches_cards_own(u64::MAX, 0));
+        assert!(touches_cards_own(100, 4));
+        assert!(touches_card_ranges(100, 4, &[]));
+    }
+
+    #[test]
+    fn card_reads_use_half_open_ranges_and_reject_overflow() {
+        let ranges = &[(100, 200), (300, 400)];
+        assert!(!touches_card_ranges(220, 16, ranges));
+        assert!(!touches_card_ranges(96, 4, ranges));
+        assert!(!touches_card_ranges(200, 4, ranges));
+        assert!(touches_card_ranges(96, 5, ranges));
+        assert!(touches_card_ranges(199, 4, ranges));
+        assert!(touches_card_ranges(320, 16, ranges));
+        assert!(touches_card_ranges(u64::MAX - 1, 2, ranges));
+        assert!(touches_card_ranges(u64::MAX, 1, ranges));
+    }
 
     #[test]
     fn mapped_first_fill_tracks_submissions_before_heap_publication() {
