@@ -895,6 +895,11 @@ struct Structure {
     /// and `watch::region_epoch`s) when `VODKA_RTAS_OPT_V2=1`; `None` for TLASes or
     /// any BLAS with GPU-written / unwatched / unverified inputs.
     cpu_blas_key: Option<u64>,
+    /// Instance count (`NumDescs`) for a TLAS (0 for BLAS), checked directly before
+    /// `VODKA_TLAS_REFIT=1` promotes a full TLAS build to `PERFORM_UPDATE`.
+    instance_count: u32,
+    /// Consecutive `VODKA_TLAS_REFIT=1` refits performed since the last full TLAS build.
+    tlas_refit_streak: u32,
 }
 
 impl Structure {
@@ -2762,6 +2767,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 compacted,
                 updated,
                 cpu_blas_key: None,
+                instance_count: 0,
+                tlas_refit_streak: 0,
             },
         );
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -2796,6 +2803,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         Ok(h) => h,
         Err(r) => return refuse(r),
     };
+    let flags = effective_tlas_flags(top, flags, tlas_refit_on());
     let mut job = Job {
         dest,
         top,
@@ -3068,6 +3076,104 @@ fn parse_rtas_opt_v2(val: Option<&std::ffi::OsStr>) -> bool {
 fn rtas_opt_v2_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| parse_rtas_opt_v2(std::env::var_os("VODKA_RTAS_OPT_V2").as_deref()))
+}
+
+const DEFAULT_TLAS_REFIT_INTERVAL: u32 = 8;
+
+fn parse_tlas_refit(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| v == "1")
+}
+
+fn parse_tlas_refit_interval(val: Option<&std::ffi::OsStr>) -> u32 {
+    val.and_then(|v| v.to_str())
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(DEFAULT_TLAS_REFIT_INTERVAL)
+}
+
+/// Opt-in (`VODKA_TLAS_REFIT=1`, default off; composes cleanly with `VODKA_RTAS_OPT=1` and
+/// `VODKA_RTAS_OPT_V2=1`):
+/// 1. Ensures TLAS builds request `ALLOW_UPDATE` and size dest/scratch for both build and update.
+/// 2. Periodically refits (`PERFORM_UPDATE` with `SourceAccelerationStructureData = dest_gpu`)
+///    when a TLAS targets the same destination buffer with the exact same `NumDescs` and base
+///    build flags, forcing a fresh full rebuild every `VODKA_TLAS_REFIT_INTERVAL` frames
+///    (default 8) to prevent BVH quality degradation.
+fn tlas_refit_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_tlas_refit(std::env::var_os("VODKA_TLAS_REFIT").as_deref()))
+}
+
+fn tlas_refit_interval() -> u32 {
+    static INTERVAL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *INTERVAL.get_or_init(|| parse_tlas_refit_interval(std::env::var_os("VODKA_TLAS_REFIT_INTERVAL").as_deref()))
+}
+
+#[inline]
+fn effective_tlas_flags(top: bool, flags: u32, tlas_refit: bool) -> u32 {
+    if top && tlas_refit { flags | ALLOW_UPDATE } else { flags }
+}
+
+#[inline]
+fn tlas_prebuild_scratch(top: bool, result: u64, build_scratch: u64, update_scratch: u64, tlas_refit: bool) -> u64 {
+    let base = if top && tlas_refit { build_scratch.max(update_scratch) } else { build_scratch };
+    if result > 0 { base.max(256) } else { base }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExistingTlasState {
+    top: bool,
+    updatable: bool,
+    gpu: u64,
+    resource_raw: usize,
+    build_flags: u32,
+    geom_sig: u64,
+    instance_count: u32,
+    refit_streak: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TlasRefitCandidate {
+    top: bool,
+    rehydrate: bool,
+    requested_flags: u32,
+    gpu: u64,
+    resource_raw: usize,
+    geom_sig: u64,
+    instance_count: u32,
+    scratch_available: Option<u64>,
+    update_scratch_needed: u64,
+}
+
+fn can_refit_tlas(
+    tlas_refit: bool,
+    interval: u32,
+    existing: Option<ExistingTlasState>,
+    candidate: TlasRefitCandidate,
+) -> bool {
+    if !tlas_refit || interval <= 1 || !candidate.top || candidate.rehydrate || candidate.instance_count == 0 {
+        return false;
+    }
+    if candidate.requested_flags & PERFORM_UPDATE != 0
+        || candidate.requested_flags & ALLOW_UPDATE == 0
+        || candidate.requested_flags & ALLOW_COMPACTION != 0
+    {
+        return false;
+    }
+    if candidate.scratch_available.is_some_and(|avail| avail < candidate.update_scratch_needed) {
+        return false;
+    }
+    let Some(prev) = existing else {
+        return false;
+    };
+    let base_flags = candidate.requested_flags & !PERFORM_UPDATE;
+    prev.top
+        && prev.updatable
+        && prev.gpu == candidate.gpu
+        && prev.resource_raw == candidate.resource_raw
+        && prev.instance_count == candidate.instance_count
+        && prev.geom_sig == candidate.geom_sig
+        && prev.build_flags == base_flags
+        && prev.refit_streak.saturating_add(1) < interval
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3428,7 +3534,8 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             }
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
-        let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
+        let flags = effective_tlas_flags(h.top, h.flags, tlas_refit_on());
+        let inputs = host_inputs(h.top, flags, h.count, &geometries, instances);
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
         unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
@@ -3446,7 +3553,13 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             // D3D12 may need none for a structure it builds: the title is told 256 bytes (the
             // scratch's alignment) for it.
             let result = info.ResultDataMaxSizeInBytes;
-            let scratch = if result > 0 { info.ScratchDataSizeInBytes.max(256) } else { info.ScratchDataSizeInBytes };
+            let scratch = tlas_prebuild_scratch(
+                top,
+                result,
+                info.ScratchDataSizeInBytes,
+                info.UpdateScratchDataSizeInBytes,
+                tlas_refit_on(),
+            );
             Some([result, scratch, info.UpdateScratchDataSizeInBytes])
         }
         Err(r) => {
@@ -3964,6 +4077,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut title_scratch_resources: Vec<ID3D12Resource> = Vec::new();
     let mut unresolved_title_scratch = false;
     let rtas_opt_v2 = rtas_opt_v2_on();
+    let tlas_refit = tlas_refit_on();
+    let tlas_interval = tlas_refit_interval();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
     // offset in it, for a rehydrate).
     let mut build_memory = Vec::new();
@@ -4000,13 +4115,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 .and_then(|m| m.get(&job.dest))
                 .map_or((None, false, None), |s| (Some(s.update_source()), s.compactable, s.lease.clone()));
             let geom_sig = job.geom_sig;
-            let flags = resolved_build_flags(job.flags, source, job.top, geom_sig, amd);
-            let updating = flags & PERFORM_UPDATE != 0;
+            let mut flags = resolved_build_flags(job.flags, source, job.top, geom_sig, amd);
+            let mut updating = flags & PERFORM_UPDATE != 0;
             if job.flags & PERFORM_UPDATE != 0 && !updating {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
             }
             let instance_descs = instances.map_or(0, |t| t.0);
-            let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
+            let mut inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
             // Keep the driver allocation outside the structure map's write lock.
             let post_for_job = if updating && !was_compactable {
@@ -4038,6 +4153,43 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let Some((resource, gpu, lease, span, capacity)) = placed else {
                 gone(m, job.dest);
                 continue;
+            };
+            let existing_tlas = if tlas_refit && job.top {
+                m.get(&job.dest).map(|s| ExistingTlasState {
+                    top: s.top,
+                    updatable: s.updatable,
+                    gpu: s.gpu,
+                    resource_raw: s.resource.as_raw() as usize,
+                    build_flags: s.build_flags,
+                    geom_sig: s.geom_sig,
+                    instance_count: s.instance_count,
+                    refit_streak: s.tlas_refit_streak,
+                })
+            } else {
+                None
+            };
+            let tlas_refit_streak = if can_refit_tlas(
+                tlas_refit,
+                tlas_interval,
+                existing_tlas,
+                TlasRefitCandidate {
+                    top: job.top,
+                    rehydrate,
+                    requested_flags: flags,
+                    gpu,
+                    resource_raw: resource.as_raw() as usize,
+                    geom_sig,
+                    instance_count: job.count,
+                    scratch_available: job.scratch.as_ref().map(|(_, range, _)| *range),
+                    update_scratch_needed: info.UpdateScratchDataSizeInBytes,
+                },
+            ) {
+                flags |= PERFORM_UPDATE;
+                updating = true;
+                inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
+                existing_tlas.map_or(0, |s| s.refit_streak.saturating_add(1))
+            } else {
+                0
             };
             let cpu_blas_key = if rtas_opt_v2 && !job.top && !rehydrate {
                 compute_cpu_blas_key(job, flags)
@@ -4204,6 +4356,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     compacted,
                     updated,
                     cpu_blas_key,
+                    instance_count: if job.top { job.count } else { 0 },
+                    tlas_refit_streak,
                 },
             );
             descs.push((
@@ -4720,7 +4874,205 @@ mod build_batch_tests {
     }
 }
 
-/// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
+#[cfg(test)]
+mod tlas_refit_tests {
+    use std::ffi::OsStr;
+
+    use super::{
+        ALLOW_COMPACTION, ALLOW_UPDATE, DEFAULT_TLAS_REFIT_INTERVAL, ExistingTlasState, FastTraceMode, PERFORM_UPDATE,
+        TlasRefitCandidate, can_refit_tlas, effective_tlas_flags, fast_trace_flags_with, geom_signature,
+        parse_tlas_refit, parse_tlas_refit_interval, tlas_prebuild_scratch, tlas_refit_interval, tlas_refit_on,
+    };
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD,
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+    };
+
+    #[test]
+    fn tlas_refit_env_parsing_and_defaults() {
+        assert!(!tlas_refit_on());
+        assert_eq!(tlas_refit_interval(), DEFAULT_TLAS_REFIT_INTERVAL);
+
+        assert!(!parse_tlas_refit(None));
+        assert!(!parse_tlas_refit(Some(OsStr::new(""))));
+        assert!(!parse_tlas_refit(Some(OsStr::new("0"))));
+        assert!(!parse_tlas_refit(Some(OsStr::new("true"))));
+        assert!(parse_tlas_refit(Some(OsStr::new("1"))));
+
+        assert_eq!(parse_tlas_refit_interval(None), 8);
+        assert_eq!(parse_tlas_refit_interval(Some(OsStr::new(""))), 8);
+        assert_eq!(parse_tlas_refit_interval(Some(OsStr::new("0"))), 8);
+        assert_eq!(parse_tlas_refit_interval(Some(OsStr::new("abc"))), 8);
+        assert_eq!(parse_tlas_refit_interval(Some(OsStr::new("1"))), 1);
+        assert_eq!(parse_tlas_refit_interval(Some(OsStr::new("16"))), 16);
+        assert_eq!(parse_tlas_refit_interval(Some(OsStr::new(" 4 "))), 4);
+    }
+
+    #[test]
+    fn tlas_refit_flags_and_scratch_compose_with_rtas_opt() {
+        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+
+        // Off: flags unchanged for both TLAS and BLAS.
+        assert_eq!(effective_tlas_flags(true, fast_build, false), fast_build);
+        assert_eq!(effective_tlas_flags(false, fast_build, false), fast_build);
+
+        // On: adds ALLOW_UPDATE only for TLAS, leaves BLAS untouched.
+        let tlas_flags = effective_tlas_flags(true, fast_build, true);
+        assert_eq!(tlas_flags, fast_build | ALLOW_UPDATE);
+        assert_eq!(effective_tlas_flags(false, fast_build, true), fast_build);
+
+        // Composes cleanly with VODKA_RTAS_OPT=0 (promotes TLAS to FAST_TRACE) and =1 (keeps FAST_BUILD).
+        assert_eq!(fast_trace_flags_with(true, tlas_flags, FastTraceMode::Default, false), fast_trace | ALLOW_UPDATE);
+        assert_eq!(fast_trace_flags_with(true, tlas_flags, FastTraceMode::Default, true), fast_build | ALLOW_UPDATE);
+
+        // Scratch sizing ensures enough bytes for both build and update when TLAS refit is on.
+        assert_eq!(tlas_prebuild_scratch(true, 4096, 1024, 2048, true), 2048);
+        assert_eq!(tlas_prebuild_scratch(true, 4096, 4096, 2048, true), 4096);
+        assert_eq!(tlas_prebuild_scratch(true, 4096, 1024, 2048, false), 1024);
+        assert_eq!(tlas_prebuild_scratch(false, 4096, 1024, 2048, true), 1024);
+        assert_eq!(tlas_prebuild_scratch(true, 4096, 0, 0, true), 256);
+    }
+
+    #[test]
+    fn tlas_refit_eligibility_is_strictly_conservative() {
+        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        let base_flags = fast_build | ALLOW_UPDATE;
+        let count = 512;
+        let sig = geom_signature(true, count, &[]);
+
+        let existing = ExistingTlasState {
+            top: true,
+            updatable: true,
+            gpu: 0x2000_0000,
+            resource_raw: 0xabcd,
+            build_flags: base_flags,
+            geom_sig: sig,
+            instance_count: count,
+            refit_streak: 0,
+        };
+        let matching = TlasRefitCandidate {
+            top: true,
+            rehydrate: false,
+            requested_flags: base_flags,
+            gpu: 0x2000_0000,
+            resource_raw: 0xabcd,
+            geom_sig: sig,
+            instance_count: count,
+            scratch_available: Some(4096),
+            update_scratch_needed: 2048,
+        };
+
+        // Disabled -> never refit.
+        assert!(!can_refit_tlas(false, 8, Some(existing), matching));
+        // Enabled + exact match -> eligible.
+        assert!(can_refit_tlas(true, 8, Some(existing), matching));
+
+        // First build (no existing structure) -> full rebuild.
+        assert!(!can_refit_tlas(true, 8, None, matching));
+        // BLAS -> never refit via TLAS path.
+        assert!(!can_refit_tlas(true, 8, Some(existing), TlasRefitCandidate { top: false, ..matching }));
+        // Rehydrate -> full rebuild.
+        assert!(!can_refit_tlas(true, 8, Some(existing), TlasRefitCandidate { rehydrate: true, ..matching }));
+        // Empty TLAS -> full rebuild.
+        assert!(!can_refit_tlas(true, 8, Some(existing), TlasRefitCandidate { instance_count: 0, ..matching }));
+        // Instance count change -> full rebuild.
+        assert!(!can_refit_tlas(
+            true,
+            8,
+            Some(existing),
+            TlasRefitCandidate {
+                instance_count: count + 1,
+                geom_sig: geom_signature(true, count + 1, &[]),
+                ..matching
+            }
+        ));
+        // Dest buffer GPU VA or resource change -> full rebuild.
+        assert!(!can_refit_tlas(true, 8, Some(existing), TlasRefitCandidate { gpu: 0x3000_0000, ..matching }));
+        assert!(!can_refit_tlas(true, 8, Some(existing), TlasRefitCandidate { resource_raw: 0xef01, ..matching }));
+        // Base build flags change -> full rebuild.
+        assert!(!can_refit_tlas(
+            true,
+            8,
+            Some(existing),
+            TlasRefitCandidate { requested_flags: ALLOW_UPDATE, ..matching }
+        ));
+        // Previous build lacked ALLOW_UPDATE -> full rebuild.
+        assert!(!can_refit_tlas(true, 8, Some(ExistingTlasState { updatable: false, ..existing }), matching));
+        // Already requesting PERFORM_UPDATE or ALLOW_COMPACTION -> not promoted here.
+        assert!(!can_refit_tlas(
+            true,
+            8,
+            Some(existing),
+            TlasRefitCandidate { requested_flags: base_flags | PERFORM_UPDATE, ..matching }
+        ));
+        assert!(!can_refit_tlas(
+            true,
+            8,
+            Some(existing),
+            TlasRefitCandidate { requested_flags: base_flags | ALLOW_COMPACTION, ..matching }
+        ));
+        // Insufficient title scratch -> full rebuild.
+        assert!(!can_refit_tlas(
+            true,
+            8,
+            Some(existing),
+            TlasRefitCandidate { scratch_available: Some(1024), update_scratch_needed: 2048, ..matching }
+        ));
+    }
+
+    #[test]
+    fn tlas_refit_periodic_full_rebuild_interval() {
+        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        let base_flags = fast_build | ALLOW_UPDATE;
+        let count = 256;
+        let sig = geom_signature(true, count, &[]);
+
+        let mut existing = ExistingTlasState {
+            top: true,
+            updatable: true,
+            gpu: 0x2000_0000,
+            resource_raw: 0xabcd,
+            build_flags: base_flags,
+            geom_sig: sig,
+            instance_count: count,
+            refit_streak: 0,
+        };
+        let candidate = TlasRefitCandidate {
+            top: true,
+            rehydrate: false,
+            requested_flags: base_flags,
+            gpu: 0x2000_0000,
+            resource_raw: 0xabcd,
+            geom_sig: sig,
+            instance_count: count,
+            scratch_available: None,
+            update_scratch_needed: 1024,
+        };
+
+        // Interval 1: always full rebuild (0 refits).
+        assert!(!can_refit_tlas(true, 1, Some(existing), candidate));
+
+        // Default interval 8: frames 1..=7 refit (7 consecutive refits), frame 8 does full rebuild.
+        let mut refits = Vec::new();
+        for _frame in 1..=16 {
+            let did_refit = can_refit_tlas(true, 8, Some(existing), candidate);
+            refits.push(did_refit);
+            existing.refit_streak = if did_refit { existing.refit_streak + 1 } else { 0 };
+        }
+        assert_eq!(
+            refits,
+            vec![
+                true, true, true, true, true, true, true, false,
+                true, true, true, true, true, true, true, false,
+            ]
+        );
+    }
+}
+
+/// D3D12's (and the title's build descriptions') `ALLOW_UPDATE`, `ALLOW_COMPACTION`,
+/// and `PERFORM_UPDATE` build flags.
+const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
 const PERFORM_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
 
