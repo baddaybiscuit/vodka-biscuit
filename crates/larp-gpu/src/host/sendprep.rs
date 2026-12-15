@@ -257,61 +257,166 @@ fn summary(
     line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>,
     textures: &mut TextureWrites,
 ) -> Summary {
-    use super::Step;
     let mut s = Summary::default();
     for h in hosts {
         let d = h.deferred();
-        // HostList::wrote would lock again and clone every host texture.
-        textures.extend(d.wrote.keys().copied());
-        s.weight += 1;
-        for step in &d.copies {
-            s.weight += 1;
-            match step {
-                &Step::Copy(dst, src, len, _) => {
-                    s.weight += (len >> 16) as u64;
-                    s.reads.push((0, src, src + len, K_COPY));
-                    s.reads.push((0, dst, dst + len, K_COPY));
-                    s.title_writes.push((dst, dst + len));
-                    // A copy may move to the card when it meets a flight.
-                    s.writes.push((0, dst, dst + len));
-                }
-                &Step::Fill(_, src, len, _) => {
-                    s.weight += (len >> 16) as u64;
-                    s.reads.push((0, src, src + len, K_FILL));
-                }
-                &Step::HostRead(src, len, _) => s.reads.push((0, src, src + len, K_HOST)),
-                Step::Refresh(copy, address, len, _) | Step::Exact(copy, address, len, _) => {
-                    let (from, to) = (*address, *address + *len);
-                    let mine = std::sync::Arc::as_ptr(copy) as usize;
-                    s.reads.push((mine, from, to, K_REFRESH));
-                    if matches!(step, Step::Refresh(..))
-                        && let Some((w, by)) = line
-                        && super::touches_other(w, by, mine, from, to)
-                    {
-                        // This may update a GPU-visible copy during
-                        // preparation, ahead of every list in the group.
-                        s.title_writes.push((from, to));
-                        for &(o, a, b) in by.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
-                            s.writes.push((o, a.max(from), b.min(to)));
-                        }
-                    }
-                }
-                Step::GpuWrite(copy, address, len) => {
-                    s.writes.push((std::sync::Arc::as_ptr(copy) as usize, *address, *address + *len));
-                }
-                Step::Run(_) => s.run = true,
-                Step::Host(_) => {}
-            }
-        }
-        s.writes.extend(d.writes.iter().map(|&(at, _, len)| (0, at, at.saturating_add(len))));
-        for &(_, at, [row, rows, pitch]) in d.backs.iter() {
-            if row > 0 && rows > 0 {
-                let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
-                s.writes.push((0, at, at.saturating_add(span)));
-            }
+        if let Some(p) = d.prepared() {
+            s.take_prepared(p, line);
+            textures.extend_from_slice(&p.textures);
+        } else {
+            add_host(&mut s, &d, line, textures);
         }
     }
     s
+}
+
+/// `VODKA_PREP_AT_CLOSE` (default off; `1`/`on`/`true`/`yes`): the facts of a
+/// title list that cannot change after it closes are gathered by the thread
+/// that closes it, and submission planning merges them.
+fn parse_prep_at_close(raw: Option<&str>) -> bool {
+    matches!(raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1" | "on" | "true" | "yes"))
+}
+
+pub(super) fn prep_at_close() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_prep_at_close(std::env::var("VODKA_PREP_AT_CLOSE").ok().as_deref()))
+}
+
+/// One host list's line-independent summary, made at its close. `key` is the
+/// extent of the recording it was made from: a recording only appends
+/// (`Deferred::clear` drops this), so a list that grew since is stale and is
+/// summarized again at submission.
+pub(super) struct Prepared {
+    key: (usize, usize, usize, usize),
+    summary: Summary,
+    textures: TextureWrites,
+    pub(super) touch: super::DeferredTouch,
+    /// Its refreshes (copy, from, to): the only steps that read the line.
+    refreshes: Vec<(usize, usize, usize)>,
+}
+
+fn extent(d: &super::Deferred) -> (usize, usize, usize, usize) {
+    (d.copies.len(), d.writes.len(), d.backs.len(), d.wrote.len())
+}
+
+impl Prepared {
+    pub(super) fn valid_for(&self, d: &super::Deferred) -> bool {
+        self.key == extent(d)
+    }
+}
+
+/// Gathers what planning will need of `d` ([`summary`] with no line).
+pub(super) fn prepare(d: &super::Deferred) -> Prepared {
+    use super::Step;
+    let mut textures = TextureWrites::new();
+    let mut summary = Summary::default();
+    add_host(&mut summary, d, None, &mut textures);
+    let refreshes = d
+        .copies
+        .iter()
+        .filter_map(|step| match step {
+            Step::Refresh(copy, address, len, _) => {
+                Some((std::sync::Arc::as_ptr(copy) as usize, *address, *address + *len))
+            }
+            _ => None,
+        })
+        .collect();
+    let touch = summary.deferred_touch();
+    Prepared { key: extent(d), summary, textures, refreshes, touch }
+}
+
+impl Summary {
+    fn deferred_touch(&self) -> super::DeferredTouch {
+        super::DeferredTouch {
+            reads: self
+                .reads
+                .iter()
+                .filter_map(|&(copy, from, to, kind)| (kind == K_REFRESH).then_some((copy, from, to)))
+                .collect(),
+            // The summary uses owner zero for everything except GpuWrite.
+            writes: self.writes.iter().copied().filter(|&(copy, _, _)| copy != 0).collect(),
+        }
+    }
+
+    fn take_prepared(&mut self, p: &Prepared, line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>) {
+        self.weight += p.summary.weight;
+        self.run |= p.summary.run;
+        self.reads.extend_from_slice(&p.summary.reads);
+        self.writes.extend_from_slice(&p.summary.writes);
+        self.title_writes.extend_from_slice(&p.summary.title_writes);
+        if let Some(line) = line {
+            for &(mine, from, to) in &p.refreshes {
+                self.line_refresh(mine, from, to, line);
+            }
+        }
+    }
+
+    fn line_refresh(
+        &mut self,
+        mine: usize,
+        from: usize,
+        to: usize,
+        (w, by): (&[(usize, usize)], &[(usize, usize, usize)]),
+    ) {
+        if super::touches_other(w, by, mine, from, to) {
+            // This may update a GPU-visible copy during
+            // preparation, ahead of every list in the group.
+            self.title_writes.push((from, to));
+            for &(o, a, b) in by.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
+                self.writes.push((o, a.max(from), b.min(to)));
+            }
+        }
+    }
+}
+
+fn add_host(
+    s: &mut Summary,
+    d: &super::Deferred,
+    line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>,
+    textures: &mut TextureWrites,
+) {
+    use super::Step;
+    // HostList::wrote would lock again and clone every host texture.
+    textures.extend(d.wrote.keys().copied());
+    s.weight += 1;
+    for step in &d.copies {
+        s.weight += 1;
+        match step {
+            &Step::Copy(dst, src, len, _) => {
+                s.weight += (len >> 16) as u64;
+                s.reads.push((0, src, src + len, K_COPY));
+                s.reads.push((0, dst, dst + len, K_COPY));
+                s.title_writes.push((dst, dst + len));
+                // A copy may move to the card when it meets a flight.
+                s.writes.push((0, dst, dst + len));
+            }
+            &Step::Fill(_, src, len, _) => {
+                s.weight += (len >> 16) as u64;
+                s.reads.push((0, src, src + len, K_FILL));
+            }
+            &Step::HostRead(src, len, _) => s.reads.push((0, src, src + len, K_HOST)),
+            Step::Refresh(copy, address, len, _) | Step::Exact(copy, address, len, _) => {
+                let (from, to) = (*address, *address + *len);
+                let mine = std::sync::Arc::as_ptr(copy) as usize;
+                s.reads.push((mine, from, to, K_REFRESH));
+                if matches!(step, Step::Refresh(..)) && let Some(line) = line {
+                    s.line_refresh(mine, from, to, line);
+                }
+            }
+            Step::GpuWrite(copy, address, len) => {
+                s.writes.push((std::sync::Arc::as_ptr(copy) as usize, *address, *address + *len));
+            }
+            Step::Run(_) => s.run = true,
+            Step::Host(_) => {}
+        }
+    }
+    s.writes.extend(d.writes.iter().map(|&(at, _, len)| (0, at, at.saturating_add(len))));
+    for &(_, at, [row, rows, pitch]) in d.backs.iter() {
+        if row > 0 && rows > 0 {
+            let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
+            s.writes.push((0, at, at.saturating_add(span)));
+        }
+    }
 }
 
 /// The prefix's writes and reads, joined, for the checks of what follows.
@@ -396,6 +501,13 @@ fn quick_weight(lists: &[This], threshold: u64) -> u64 {
     for &l in lists {
         for h in crate::list::host_lists_of(l) {
             let d = h.deferred();
+            if let Some(prepared) = d.prepared() {
+                total += prepared.summary.weight;
+                if total >= threshold {
+                    return total;
+                }
+                continue;
+            }
             total += 1 + d.copies.len() as u64;
             if total >= threshold {
                 return total;
@@ -433,7 +545,11 @@ pub(crate) fn prefix_safe_for_stream(prefix: &[This]) -> bool {
         }
         for h in crate::list::host_lists_of(list) {
             let d = h.deferred();
-            textures.extend(d.wrote.keys().copied());
+            if let Some(prepared) = d.prepared() {
+                textures.extend_from_slice(&prepared.textures);
+            } else {
+                textures.extend(d.wrote.keys().copied());
+            }
         }
         tex_ends.push(textures.len());
     }
@@ -1149,5 +1265,64 @@ mod tests {
         assert!(!should_skip_split_for_depth(true, 4, 4));
         assert!(should_skip_split_for_depth(true, 5, 4));
     }
-}
+    #[test]
+    fn prep_at_close_env_parsing() {
+        for on in ["1", " ON ", "True", "yes"] {
+            assert!(parse_prep_at_close(Some(on)), "{on}");
+        }
+        for off in ["", "0", "off", "false", "2"] {
+            assert!(!parse_prep_at_close(Some(off)), "{off}");
+        }
+        assert!(!parse_prep_at_close(None));
+    }
 
+    #[test]
+    fn prepared_summary_matches_direct_and_invalidates_on_append() {
+        use super::super::{Deferred, Step, StepFrom};
+        let mut d = Deferred::default();
+        d.copies.push(Step::Copy(100, 200, 65536, StepFrom::CopyRegion));
+        d.copies.push(Step::Fill(300, 400, 128, StepFrom::FillTable));
+        d.copies.push(Step::Run(Box::new(|| {})));
+        d.prepared = Some(Box::new(prepare(&d)));
+        let cached = d.prepared().unwrap();
+        let mut direct = Summary::default();
+        let mut early = Summary::default();
+        let mut textures = TextureWrites::new();
+        add_host(&mut direct, &d, None, &mut textures);
+        early.take_prepared(cached, None);
+        assert_eq!(direct.weight, early.weight);
+        assert_eq!(direct.run, early.run);
+        assert_eq!(direct.writes, early.writes);
+        assert_eq!(direct.reads, early.reads);
+        assert_eq!(direct.title_writes, early.title_writes);
+        assert_eq!(textures, cached.textures);
+        d.copies.push(Step::Host(Box::new(|| {})));
+        assert!(d.prepared().is_none());
+        d.clear();
+        assert!(d.prepared.is_none());
+    }
+
+    #[test]
+    fn prepared_touch_merges_only_host_copy_ranges() {
+        let mut d = super::super::Deferred::default();
+        let mut prepared = prepare(&d);
+        prepared.summary.reads = vec![(1, 12, 20, K_REFRESH), (1, 10, 15, K_REFRESH), (0, 90, 100, K_FILL)];
+        prepared.summary.writes = vec![(2, 20, 30), (0, 50, 60)];
+        prepared.refreshes.push((1, 12, 20));
+        prepared.touch = prepared.summary.deferred_touch();
+
+        let line = (&[(15, 25)][..], &[(2, 15, 25)][..]);
+        let mut merged = Summary::default();
+        merged.take_prepared(&prepared, Some(line));
+        assert_eq!(merged.title_writes, [(12, 20)]);
+        assert_eq!(merged.writes.last(), Some(&(2, 15, 20)));
+
+        d.prepared = Some(Box::new(prepared));
+        let mut touch = super::super::Touch::default();
+        touch.add_deferred(&d);
+        assert_eq!(&*touch.reads[&1], &[(10, 20)]);
+        assert_eq!(&*touch.writes[&2], &[(20, 30)]);
+        assert_eq!(touch.reads.len(), 1);
+        assert_eq!(touch.writes.len(), 1);
+    }
+}

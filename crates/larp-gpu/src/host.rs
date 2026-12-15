@@ -4805,6 +4805,7 @@ enum Step {
 /// the upload buffers its GPU commands read, kept until the list is reset.
 #[derive(Default)]
 struct Deferred {
+    prepared: Option<Box<sendprep::Prepared>>,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     /// Sorted union of this recording's Step::GpuWrite ranges. Promoted
@@ -4923,6 +4924,10 @@ impl DeferredRefreshBatch<'_> {
 }
 
 impl Deferred {
+    fn prepared(&self) -> Option<&sendprep::Prepared> {
+        self.prepared.as_deref().filter(|prepared| prepared.valid_for(self))
+    }
+
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -4955,6 +4960,7 @@ impl Deferred {
     /// in the order of its declaration, the order they were dropped in.
     fn clear(&mut self) {
         let Deferred {
+            prepared,
             copies,
             gpu_writes,
             uploads,
@@ -4983,6 +4989,7 @@ impl Deferred {
         } = self;
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
+        *prepared = None;
         copies.reuse();
         gpu_writes.reuse();
         uploads.reuse();
@@ -5611,6 +5618,36 @@ struct Touch {
     from: u64,
 }
 
+/// Copy ranges that depend only on the recording, shared with send planning.
+#[derive(Default)]
+struct DeferredTouch {
+    reads: Vec<(usize, usize, usize)>,
+    writes: Vec<(usize, usize, usize)>,
+}
+
+impl DeferredTouch {
+    fn range(step: &Step) -> Option<(bool, usize, usize, usize)> {
+        use std::sync::Arc;
+        match step {
+            Step::Refresh(copy, from, len, _) | Step::Exact(copy, from, len, _) => {
+                Some((false, Arc::as_ptr(copy) as usize, *from, *from + *len))
+            }
+            Step::GpuWrite(copy, from, len) => Some((true, Arc::as_ptr(copy) as usize, *from, *from + *len)),
+            _ => None,
+        }
+    }
+}
+
+fn add_touch_range(to: &mut FastMap<usize, TouchRanges>, shadow: usize, from: usize, end: usize) {
+    use std::collections::hash_map::Entry;
+    match to.entry(shadow) {
+        Entry::Occupied(mut e) => e.get_mut().push((from, end)),
+        Entry::Vacant(e) => {
+            e.insert(TouchRanges::One((from, end)));
+        }
+    }
+}
+
 impl Touch {
     /// Of the lists `runs` of a submission, with its compare `card` and
     /// what its own work did, `noted`; `from`, its host queue's fence value
@@ -5618,15 +5655,6 @@ impl Touch {
     fn of(runs: &[&HostList], card: Option<&CardPlan>, noted: &PreludeNotes, from: u64) -> Touch {
         use std::sync::Arc;
         let mut t = Touch { from, ..Touch::default() };
-        let add = |to: &mut FastMap<usize, TouchRanges>, shadow: usize, from: usize, end: usize| {
-            use std::collections::hash_map::Entry;
-            match to.entry(shadow) {
-                Entry::Occupied(mut e) => e.get_mut().push((from, end)),
-                Entry::Vacant(e) => {
-                    e.insert(TouchRanges::One((from, end)));
-                }
-            }
-        };
         for list in runs {
             t.rt_read |= list.rt_read.load(Ordering::Relaxed);
             t.rt_write |= list.rt_write.load(Ordering::Relaxed);
@@ -5637,35 +5665,25 @@ impl Touch {
             }
             {
                 let deferred = list.deferred();
-                for step in &deferred.copies {
-                    match step {
-                        Step::Refresh(shadow, address, len, _) | Step::Exact(shadow, address, len, _) => {
-                            add(&mut t.reads, Arc::as_ptr(shadow) as usize, *address, *address + *len)
-                        }
-                        Step::GpuWrite(shadow, address, len) => {
-                            add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len)
-                        }
-                        _ => {}
-                    }
-                }
+                t.add_deferred(&deferred);
                 for &key in deferred.copies_held.keys() {
                     t.held.insert(key);
                 }
             }
             if list.has_dirty(DIRTY_CARD_DECLARED) {
                 for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                    add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
+                    add_touch_range(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
                 }
             }
             if list.has_dirty(DIRTY_CARD_CLOSED) {
                 for (shadow, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                    add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
-                    add(&mut t.steps, Arc::as_ptr(from) as usize, *address, *address + *len);
+                    add_touch_range(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
+                    add_touch_range(&mut t.steps, Arc::as_ptr(from) as usize, *address, *address + *len);
                 }
             }
             if list.has_dirty(DIRTY_CARD_READS) {
                 for &(shadow, from, end) in list.card_reads.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                    add(&mut t.steps, shadow, from, end);
+                    add_touch_range(&mut t.steps, shadow, from, end);
                 }
             }
         }
@@ -5681,6 +5699,24 @@ impl Touch {
             ranges.join();
         }
         t
+    }
+
+    fn add_deferred(&mut self, deferred: &Deferred) {
+        if let Some(prepared) = deferred.prepared() {
+            for &(copy, from, end) in &prepared.touch.reads {
+                add_touch_range(&mut self.reads, copy, from, end);
+            }
+            for &(copy, from, end) in &prepared.touch.writes {
+                add_touch_range(&mut self.writes, copy, from, end);
+            }
+        } else {
+            for step in &deferred.copies {
+                if let Some((write, copy, from, end)) = DeferredTouch::range(step) {
+                    let ranges = if write { &mut self.writes } else { &mut self.reads };
+                    add_touch_range(ranges, copy, from, end);
+                }
+            }
+        }
     }
 
     /// Whether the submission names host copy `shadow` at all.
@@ -13246,6 +13282,10 @@ impl HostList {
     /// appended after the title's final command.
     pub(crate) fn close_title(&self) {
         self.prepare_close();
+        if sendprep::prep_at_close() {
+            let mut deferred = self.deferred();
+            deferred.prepared = Some(Box::new(sendprep::prepare(&deferred)));
+        }
         let can_park = self.gpu_work.load(Ordering::Relaxed) >= GPU_COMMANDS && late() && !dred_on();
         #[cfg(feature = "diagnostics")]
         let can_park = can_park && crate::capture::folder().is_none() && !crate::passrec::on();
@@ -14178,6 +14218,9 @@ impl HostList {
 
     /// A submission takes this host list for a title list holding `repeat`.
     pub(crate) fn mark(&self, repeat: Repeat) {
+        if repeat.again && sendprep::prep_at_close() {
+            self.deferred().prepared = None;
+        }
         let bits = u8::from(repeat.syncs) | (u8::from(repeat.again) << 1) | (u8::from(repeat.worked) << 2);
         self.repeat.store(bits, Ordering::Relaxed);
     }
