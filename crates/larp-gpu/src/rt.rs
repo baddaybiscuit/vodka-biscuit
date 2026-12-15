@@ -4593,11 +4593,8 @@ impl BuildBatch {
         let overlaps = |ranges: &BTreeMap<u64, u64>, at, end| {
             ranges.range(..end).next_back().is_some_and(|(_, &last_end)| at < last_end)
         };
-        let level_barrier = if rtas_opt {
-            self.has_blas && top
-        } else {
-            self.top.is_some_and(|old| old != top)
-        };
+        let level_barrier = self.top.is_some_and(|old| old != top);
+        let _ = rtas_opt;
         let barrier = level_barrier
             || overlaps(&self.results, dest, dest_end)
             || overlaps(&self.scratch, scratch, scratch_end);
@@ -4650,10 +4647,11 @@ mod uav_barrier_tests {
         assert!(!legacy.push_with_opt(true, 0x1000, 0x100, 0x5000, 0x100, false));
         assert!(legacy.push_with_opt(false, 0x2000, 0x100, 0x6000, 0x100, false));
 
-        // Enabled: TLAS -> BLAS (disjoint dest/scratch) needs no barrier; BLAS -> TLAS still does.
+        // Even with VODKA_RTAS_OPT=1, TLAS -> BLAS still triggers a level-change barrier
+        // so a subsequent BLAS rebuild cannot overwrite a BLAS the TLAS build is reading.
         let mut opt = BuildBatch::default();
         assert!(!opt.push_with_opt(true, 0x1000, 0x100, 0x5000, 0x100, true));
-        assert!(!opt.push_with_opt(false, 0x2000, 0x100, 0x6000, 0x100, true));
+        assert!(opt.push_with_opt(false, 0x2000, 0x100, 0x6000, 0x100, true));
         assert!(opt.push_with_opt(true, 0x3000, 0x100, 0x7000, 0x100, true));
     }
 

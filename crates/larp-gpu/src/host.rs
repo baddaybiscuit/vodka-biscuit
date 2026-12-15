@@ -2397,11 +2397,27 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             ..Default::default()
         })?;
-        let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+        let compute_priority = crate::queues::compute_priority();
+        let compute: ID3D12CommandQueue = match device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: crate::queues::compute_type(),
-            Priority: crate::queues::compute_priority(),
+            Priority: compute_priority,
             ..Default::default()
-        })?;
+        }) {
+            Ok(q) => q,
+            Err(err) if compute_priority != D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0 => {
+                tracing::warn!(
+                    priority = compute_priority,
+                    %err,
+                    "host device: compute queue creation failed at requested priority, retrying NORMAL"
+                );
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: crate::queues::compute_type(),
+                    Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
+                    ..Default::default()
+                })?
+            }
+            Err(err) => return Err(err.into()),
+        };
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let compute_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let copy_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
@@ -11179,7 +11195,7 @@ impl Host {
         let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
         // SAFETY: a plain query.
         let done = unsafe { self.fences[of].GetCompletedValue() };
-        let floor = floor.max(done);
+        let floor = floor.max(done).max(waited);
         if latest <= floor {
             return None;
         }
@@ -11762,7 +11778,7 @@ impl Host {
         // `ExecuteCommandLists` batch when submitting title work asynchronously
         // on `GRAPHICS` (never mix helper sends into `execute_own` present copies).
         let mut prelude_sends = (late && !own && queue == crate::queues::GRAPHICS && coalesce_sends()).then(PreludeSends::default);
-        let fast_present = should_fast_present_submit(own, fast_present_async());
+        let fast_present = should_fast_present_submit(own, fast_present_bypass());
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
@@ -13190,12 +13206,20 @@ impl HostList {
     pub(crate) fn note_gpu_commands(&self, preserves_twin: impl FnOnce() -> bool) {
         self.copy_after_ready.store(false, Ordering::Relaxed);
         let work = self.gpu_work.load(Ordering::Relaxed);
+        let check_v1 = !lazy_depth_twins_v2_on() && lazy_depth_twins_on() && self.has_dirty(DIRTY_SYNCED_TWIN);
+        if work != GPU_TWIN_SYNCED && !check_v1 {
+            let next = work_after_command(work, || false);
+            if next != work {
+                self.gpu_work.store(next, Ordering::Relaxed);
+            }
+            return;
+        }
         let preserved = preserves_twin();
         let next = work_after_command(work, || preserved);
         if next != work {
             self.gpu_work.store(next, Ordering::Relaxed);
         }
-        if !lazy_depth_twins_v2_on() && lazy_depth_twins_on() && !preserved && self.has_dirty(DIRTY_SYNCED_TWIN) {
+        if check_v1 && !preserved {
             self.lazy_twins.lock().unwrap_or_else(|e| e.into_inner()).invalidate_uav();
         }
     }
@@ -19238,21 +19262,31 @@ mod group_plan_tests {
         use crate::barriers::{Batch, FULL, Global};
         use PreludeWork::TitleBarriers;
 
+        let tex = Batch::test_texture;
         let g1 = Global { sync: [0x80, 0x80], access: [0x10, 0x80] };
-        let g2 = Global { sync: [0x200, 0x80], access: [0x400, 0x80] };
 
         let mut folded: Vec<PreludeWork<u32>> = Vec::new();
-        queue_barriers_with(&mut folded, vec![Batch::new(&[g1], &[])], true);
-        queue_barriers_with(&mut folded, vec![Batch::new(&[g2], &[])], true);
+        queue_barriers_with(&mut folded, vec![Batch::new(&[], &[tex(0x1000)])], true);
+        queue_barriers_with(&mut folded, vec![Batch::new(&[], &[tex(0x2000)])], true);
         assert!(matches!(
             folded.as_slice(),
-            [TitleBarriers(batches)] if batches.len() == 1 && batches[0].globals().len() == 2
+            [TitleBarriers(batches)] if batches.len() == 1 && batches[0].textures().len() == 2
+        ));
+
+        // Texture-then-global must NOT merge even when enabled so the global barrier
+        // never moves ahead of the earlier texture transition.
+        let mut tex_then_global: Vec<PreludeWork<u32>> = Vec::new();
+        queue_barriers_with(&mut tex_then_global, vec![Batch::new(&[], &[tex(0x1000)])], true);
+        queue_barriers_with(&mut tex_then_global, vec![Batch::new(&[g1], &[])], true);
+        assert!(matches!(
+            tex_then_global.as_slice(),
+            [TitleBarriers(batches)] if batches.len() == 2
         ));
 
         // When disabled (default), separate barrier batches remain separate.
         let mut unmerged: Vec<PreludeWork<u32>> = Vec::new();
-        queue_barriers_with(&mut unmerged, vec![Batch::new(&[g1], &[])], false);
-        queue_barriers_with(&mut unmerged, vec![Batch::new(&[g2], &[])], false);
+        queue_barriers_with(&mut unmerged, vec![Batch::new(&[], &[tex(0x1000)])], false);
+        queue_barriers_with(&mut unmerged, vec![Batch::new(&[], &[tex(0x2000)])], false);
         assert!(matches!(
             unmerged.as_slice(),
             [TitleBarriers(batches)] if batches.len() == 2
@@ -20134,16 +20168,23 @@ fn parse_fast_present_async(val: Option<&str>) -> bool {
 }
 
 /// Default-off opt-in (`VODKA_FAST_PRESENT_ASYNC=1`) enabling:
-/// - F2A: Fast Present on `execute_own` (`own=true`), skipping unrelated
-///   next-frame upload drains (`object_send`, `heap_send`, `pieces_send`,
-///   `texture_send`, `small_send`, `card_before`, `behind_copies`) that
-///   Present's own copy list does not depend on.
 /// - F2C: Async-compute `PreludeSends` unblock, splitting the fence signal
 ///   right after coalesced prelude uploads when `async_compute()` is on so
 ///   `sends_at` does not drag behind a multi-millisecond graphics draw batch.
 fn fast_present_async() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| parse_fast_present_async(std::env::var("VODKA_FAST_PRESENT_ASYNC").ok().as_deref()))
+}
+
+/// Separate default-off opt-in (`VODKA_FAST_PRESENT_BYPASS=1`) enabling F2A:
+/// Fast Present drain bypass on `execute_own` (`own=true`), skipping unrelated
+/// upload drains (`object_send`, `heap_send`, `pieces_send`, `texture_send`,
+/// `small_send`, `card_before`, `behind_copies`). Kept separate from
+/// `VODKA_FAST_PRESENT_ASYNC` because `own` lists can read warp or composited
+/// overlay planes whose producers are not guaranteed graphics-ordered.
+fn fast_present_bypass() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_fast_present_async(std::env::var("VODKA_FAST_PRESENT_BYPASS").ok().as_deref()))
 }
 
 fn should_fast_present_submit(own: bool, enabled: bool) -> bool {

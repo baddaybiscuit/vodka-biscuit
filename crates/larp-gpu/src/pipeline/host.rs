@@ -613,39 +613,43 @@ fn shadow_geom_strip_enabled() -> bool {
 }
 
 /// Conservative DXIL/DXBC container check for depth-only pixel shader stripping.
-/// Rejects any container that fails to parse, exports any non-`SV_Target` system
-/// value (`SV_Depth*`, `SV_Coverage`, `SV_StencilRef`, etc.), sets `PSV0`
-/// `DepthOutput`, or sets `SFI0` UAV/ROV/stencil-ref/inner-coverage feature bits.
+/// Rejects any container that fails to parse, lacks valid `OSG1`/`PSV0`/8-byte
+/// `SFI0` parts, exports any non-`SV_Target` system value (`SV_Depth*`,
+/// `SV_Coverage`, `SV_StencilRef`, etc.), sets `PSV0` `DepthOutput`, or sets
+/// `SFI0` UAV/ROV/stencil-ref/inner-coverage feature bits.
 fn dxil_ps_depth_only_safe(ps_dxil: &[u8]) -> bool {
     let Ok(ps) = larp_shader::Container::parse(ps_dxil) else {
         return false;
     };
-    if let Some(osg) = ps.part(larp_shader::FourCC::OSG1) {
-        let Some(outputs) = parse_dxbc_sig(osg.data) else {
-            return false;
-        };
-        if outputs.iter().any(|e| e.sys_val != 0) {
-            return false;
-        }
+    let Some(osg) = ps.part(larp_shader::FourCC::OSG1) else {
+        return false;
+    };
+    let Some(outputs) = parse_dxbc_sig(osg.data) else {
+        return false;
+    };
+    if outputs.iter().any(|e| e.sys_val != 0) {
+        return false;
     }
-    if let Some(psv) = ps.part(larp_shader::FourCC::PSV0) {
-        let Some(&depth_output) = psv.data.get(4) else {
-            return false;
-        };
-        if depth_output != 0 {
-            return false;
-        }
+    let Some(psv) = ps.part(larp_shader::FourCC::PSV0) else {
+        return false;
+    };
+    let Some(&depth_output) = psv.data.get(4) else {
+        return false;
+    };
+    if depth_output != 0 {
+        return false;
     }
-    // D3D_SHADER_REQUIRES_STENCIL_REF (0x200), INNER_COVERAGE (0x400),
-    // ROVS (0x1000), 64_UAVS (0x8000), UAVS_AT_EVERY_STAGE (0x10000).
-    const FORBIDDEN_SFI0: u32 = 0x0000_0200 | 0x0000_0400 | 0x0000_1000 | 0x0000_8000 | 0x0001_0000;
-    if let Some(sfi) = ps.part(larp_shader::FourCC::SFI0) {
-        let Some(flags) = sfi.data.get(0..4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes) else {
-            return false;
-        };
-        if flags & FORBIDDEN_SFI0 != 0 {
-            return false;
-        }
+    // D3D_SHADER_REQUIRES_STENCIL_REF (0x0200), INNER_COVERAGE (0x0400),
+    // ROVS (0x1000), 64_UAVS (0x0008), UAVS_AT_EVERY_STAGE (0x0004).
+    const FORBIDDEN_SFI0: u64 = 0x0200 | 0x0400 | 0x1000 | 0x0008 | 0x0004;
+    let Some(sfi) = ps.part(larp_shader::FourCC::SFI0) else {
+        return false;
+    };
+    let Some(flags) = sfi.data.get(0..8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes) else {
+        return false;
+    };
+    if flags & FORBIDDEN_SFI0 != 0 {
+        return false;
     }
     true
 }
@@ -2599,20 +2603,45 @@ mod tests {
             (*b"PSV0", vec![24, 0, 0, 0, 0, 0, 0, 0]),
             (*b"SFI0", 0u64.to_le_bytes().to_vec()),
         ]);
+        let clean_osg = sig_part(&[(b"SV_Target", 0, 0, 15, 0)]);
+        let clean_psv = vec![24, 0, 0, 0, 0, 0, 0, 0];
+        let clean_sfi = 0u64.to_le_bytes().to_vec();
         let ps_sv_depth = dxbc_container(&[
             (*b"OSG1", sig_part(&[(b"SV_Depth", 0, 15, 1, 1)])),
+            (*b"PSV0", clean_psv.clone()),
+            (*b"SFI0", clean_sfi.clone()),
         ]);
         let ps_sv_coverage = dxbc_container(&[
             (*b"OSG1", sig_part(&[(b"SV_Coverage", 0, 14, 1, 1)])),
+            (*b"PSV0", clean_psv.clone()),
+            (*b"SFI0", clean_sfi.clone()),
         ]);
         let ps_sv_stencil = dxbc_container(&[
             (*b"OSG1", sig_part(&[(b"SV_StencilRef", 0, 19, 1, 1)])),
+            (*b"PSV0", clean_psv.clone()),
+            (*b"SFI0", clean_sfi.clone()),
         ]);
         let ps_psv_depth_out = dxbc_container(&[
+            (*b"OSG1", clean_osg.clone()),
             (*b"PSV0", vec![24, 0, 0, 0, 1, 0, 0, 0]),
+            (*b"SFI0", clean_sfi.clone()),
         ]);
-        let ps_sfi_uav = dxbc_container(&[
-            (*b"SFI0", 0x0001_0000u64.to_le_bytes().to_vec()),
+        let ps_missing_osg = dxbc_container(&[
+            (*b"PSV0", clean_psv.clone()),
+            (*b"SFI0", clean_sfi.clone()),
+        ]);
+        let ps_missing_psv = dxbc_container(&[
+            (*b"OSG1", clean_osg.clone()),
+            (*b"SFI0", clean_sfi.clone()),
+        ]);
+        let ps_missing_sfi = dxbc_container(&[
+            (*b"OSG1", clean_osg.clone()),
+            (*b"PSV0", clean_psv.clone()),
+        ]);
+        let ps_short_sfi = dxbc_container(&[
+            (*b"OSG1", clean_osg.clone()),
+            (*b"PSV0", clean_psv.clone()),
+            (*b"SFI0", vec![0; 4]),
         ]);
 
         let make_translated = |ps_depth_only_safe: bool| {
@@ -2665,12 +2694,24 @@ mod tests {
         replaced_t.replaced = true;
         assert!(!shadow_ps_strip_eligible(&depth_only, false, &replaced_t, &ps_clean));
 
-        // Reject DXIL with SV_Depth, SV_Coverage, SV_StencilRef, PSV0 DepthOutput, SFI0 UAVs, or malformed bytes.
+        // Reject DXIL with SV_Depth, SV_Coverage, SV_StencilRef, PSV0 DepthOutput,
+        // missing/truncated required parts, each forbidden SFI0 bit independently, or malformed bytes.
         assert!(!shadow_ps_strip_eligible(&depth_only, false, &clean_t, &ps_sv_depth));
         assert!(!shadow_ps_strip_eligible(&depth_only, false, &clean_t, &ps_sv_coverage));
         assert!(!shadow_ps_strip_eligible(&depth_only, false, &clean_t, &ps_sv_stencil));
         assert!(!shadow_ps_strip_eligible(&depth_only, false, &clean_t, &ps_psv_depth_out));
-        assert!(!shadow_ps_strip_eligible(&depth_only, false, &clean_t, &ps_sfi_uav));
+        assert!(!shadow_ps_strip_eligible(&depth_only, false, &clean_t, &ps_missing_osg));
+        assert!(!shadow_ps_strip_eligible(&depth_only, false, &clean_t, &ps_missing_psv));
+        assert!(!shadow_ps_strip_eligible(&depth_only, false, &clean_t, &ps_missing_sfi));
+        assert!(!shadow_ps_strip_eligible(&depth_only, false, &clean_t, &ps_short_sfi));
+        for bit in [0x0004u64, 0x0008, 0x0200, 0x0400, 0x1000] {
+            let ps_sfi_bit = dxbc_container(&[
+                (*b"OSG1", clean_osg.clone()),
+                (*b"PSV0", clean_psv.clone()),
+                (*b"SFI0", bit.to_le_bytes().to_vec()),
+            ]);
+            assert!(!shadow_ps_strip_eligible(&depth_only, false, &clean_t, &ps_sfi_bit), "expected SFI0 bit {bit:#x} to be rejected");
+        }
         assert!(!shadow_ps_strip_eligible(&depth_only, false, &clean_t, b"not-dxbc"));
     }
 }

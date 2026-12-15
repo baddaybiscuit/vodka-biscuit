@@ -403,6 +403,10 @@ pub(super) fn writing(n: usize) -> u64 {
     epoch
 }
 
+static EPOCH_WAITERS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+static EPOCH_MU: [Mutex<()>; 2] = [Mutex::new(()), Mutex::new(())];
+static EPOCH_CV: [Condvar; 2] = [Condvar::new(), Condvar::new()];
+
 /// The `n` writes of `epoch` ([`writing`]) have their bytes in the card
 /// buffer. The fence drains the processor's write-combining buffers first:
 /// an `SFENCE` on x86-64 (cheaper than a full `SeqCst` fence, and enough:
@@ -417,7 +421,15 @@ pub(super) fn written(epoch: u64, n: usize) {
     };
     #[cfg(not(target_arch = "x86_64"))]
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-    WRITING[(epoch & 1) as usize].fetch_sub(n as u64, Release);
+    let slot = (epoch & 1) as usize;
+    let prev = WRITING[slot].fetch_sub(n as u64, Release);
+    if prev == n as u64 {
+        std::sync::atomic::fence(SeqCst);
+        if EPOCH_WAITERS[slot].load(Relaxed) != 0 {
+            let _guard = EPOCH_MU[slot].lock().unwrap_or_else(|e| e.into_inner());
+            EPOCH_CV[slot].notify_all();
+        }
+    }
 }
 
 /// Submission `number` is past its last take of the feed's copies, under the
@@ -465,26 +477,33 @@ pub(super) fn write_order() -> WriteOrder {
 }
 
 /// Waits until the writes in place of `epoch` (decided before its cut) have
-/// their bytes in the card buffer: a short spin, then yields, then 1 ms sleep
-/// backoff to avoid Windows priority-inversion starvation. The feed's lock is
-/// not held.
+/// their bytes in the card buffer: a short spin and yield fast path with zero
+/// syscalls when uncontended, then a `Condvar` wait woken immediately by the
+/// last writer on epoch completion. The feed's lock is not held.
 pub(super) fn wait_written(epoch: u64) {
-    let writing = &WRITING[(epoch & 1) as usize];
+    let slot = (epoch & 1) as usize;
+    let writing = &WRITING[slot];
+    if writing.load(Acquire) == 0 {
+        return;
+    }
     for _ in 0..2_000 {
         if writing.load(Acquire) == 0 {
             return;
         }
         std::hint::spin_loop();
     }
-    let mut yields = 0u32;
-    while writing.load(Acquire) != 0 {
-        if yields < 256 {
-            yields += 1;
-            std::thread::yield_now();
-        } else {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+    for _ in 0..16 {
+        if writing.load(Acquire) == 0 {
+            return;
         }
+        std::thread::yield_now();
     }
+    let mut guard = EPOCH_MU[slot].lock().unwrap_or_else(|e| e.into_inner());
+    EPOCH_WAITERS[slot].fetch_add(1, SeqCst);
+    while writing.load(Acquire) != 0 {
+        guard = EPOCH_CV[slot].wait(guard).unwrap_or_else(|e| e.into_inner());
+    }
+    EPOCH_WAITERS[slot].fetch_sub(1, Relaxed);
 }
 
 /// The meter's line (`heapfeed::line`), when in use.
@@ -779,6 +798,33 @@ mod tests {
         assert!(
             drain_time < Duration::from_millis(80),
             "convoy drain took {drain_time:?}, expected immediate wakeup"
+        );
+    }
+
+    #[test]
+    fn wait_written_wakes_immediately_on_last_writer() {
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let epoch = super::writing(2);
+        let released = Arc::new(Mutex::new(None::<Instant>));
+        let rel = Arc::clone(&released);
+
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                super::written(epoch, 1);
+                std::thread::sleep(Duration::from_millis(10));
+                *rel.lock().unwrap() = Some(Instant::now());
+                super::written(epoch, 1);
+            });
+            super::wait_written(epoch);
+        });
+
+        let wake_latency = released.lock().unwrap().expect("last writer ran").elapsed();
+        assert!(
+            wake_latency < Duration::from_millis(50),
+            "wait_written took {wake_latency:?} after last writer, expected immediate condvar wakeup"
         );
     }
 }
