@@ -6,12 +6,12 @@
 
 ### Performance vs Stock Vodka v0.7.1 (1080p Native, RTX 5070 12 GB)
 
-| Metric | Stock Vodka v0.7.1 (`LARP_UNCAPPED=1`) | `vodka-biscuit` Turbo Preset | Gain |
+| Metric | Stock Vodka v0.7.1 (default pacing) | `vodka-biscuit` Turbo Preset | Gain |
 |---|---:|---:|---:|
-| **Mean FPS** | 57.03 | **70.50+** | **+13.47 FPS (+23.6%)** |
-| **Median FPS** | 59.17 | **71.94** (p50 `13.90 ms`) | **+12.77 FPS (+21.6%)** |
-| **1% Low FPS** | 32.63 | **36.5 – 38.2** | **+3.9 – +5.5 FPS** |
-| **CPU Prep** | 3.80 ms | **3.10 – 3.30 ms** | **-0.50 to -0.70 ms** |
+| **Mean FPS** | 57.03 | **70.1 – 70.9** | **+13 FPS (+23% vs default Stock; +7–11% in GPU-heavy uncapped scenes)** |
+| **Median FPS** | 59.17 | **70.4 – 71.4** | **+11 – +12 FPS** |
+| **1% Low FPS** | 32.63 | **36.1 – 38.2** | **+3.5 – +5.5 FPS** |
+| **CPU Prep** | 3.80 ms | **3.10 – 3.40 ms** | **-0.40 to -0.70 ms** |
 
 <sub>Based on **VODKA** by skuza (a fork of `larp`) · [VODKA on Fluxer](https://fluxer.gg/KWtkSeP9) · [Ko-fi](https://ko-fi.com/skuza) · [Upstream mirror](https://git.gtahub.st/skuza/vodka)</sub>
 

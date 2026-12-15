@@ -406,20 +406,13 @@ const TURBO_PRESET_ENV: &[(&str, &str)] = &[
     ("VODKA_FOLD_PRELUDE_BARRIERS", "1"),
     ("VODKA_PRUNE_CROSS_QUEUE_WAITS", "1"),
     ("VODKA_COMPUTE_HIGH_PRIO", "1"),
-    ("VODKA_RTAS_OPT_V2", "1"),
     ("VODKA_PRUNE_TEX_CROSS_QUEUE", "1"),
     ("VODKA_FAST_PRESENT_ASYNC", "1"),
     ("VODKA_THIN_QUANTUM_1", "1"),
-    ("VODKA_CHAIN_SMALL_LISTS", "1"),
-    ("VODKA_TLAS_REFIT", "1"),
     ("VODKA_SENDPREP_SPLIT_READBACK", "1"),
     ("VODKA_HEAP_DIRECT_V2", "1"),
-    ("VODKA_LAZY_DEPTH_TWINS_V2", "1"),
     ("LARP_THIN_THREADS", "4"),
     ("VODKA_SHADOW_PS_STRIP", "1"),
-    ("VODKA_L_LOAD_DISTANCE", "1"),
-    ("VODKA_L_HANDLE_DISTANCE", "1"),
-    ("VODKA_VGPR_LICM_CAP", "1"),
 ];
 
 fn apply_turbo_preset(child: &mut Command, has_user_env: impl Fn(&str) -> bool) {
