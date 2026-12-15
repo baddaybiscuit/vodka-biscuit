@@ -116,6 +116,11 @@ pub(crate) fn stream_submit() -> bool {
     })
 }
 
+pub(crate) fn prefix_sched() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| parse_stream_submit(std::env::var("VODKA_PREFIX_SCHED").ok().as_deref()))
+}
+
 /// Parses `VODKA_THIN_STREAM_V2` (default off; enabled by `1`/`on`/`true`/`yes`).
 fn parse_stream_submit_v2(raw: Option<&str>) -> bool {
     matches!(
@@ -1070,6 +1075,9 @@ fn take_required(ready: &mut VecDeque<Arc<Recording>>, by_size: bool) -> Option<
         if !r.required.load(Acquire) {
             continue;
         }
+        if r.prefix_blocker.load(Acquire) {
+            return ready.remove(i);
+        }
         let work = r.remaining_work();
         // Strict `>` preserves FIFO order among equal-sized recordings.
         if best.is_none_or(|(_, best_work)| work > best_work) {
@@ -1411,6 +1419,7 @@ pub(crate) struct Recording {
     done: AtomicBool,
     /// Set before submission closes this recording. A reset gets a fresh one.
     required: AtomicBool,
+    prefix_blocker: AtomicBool,
     /// Number of threads currently waiting on [`Self::moved`]; avoids calling
     /// `Condvar::notify_all()` on every chunk when no submitter is waiting.
     waiters: std::sync::atomic::AtomicU32,
@@ -1534,6 +1543,7 @@ impl Recording {
             }),
             done: AtomicBool::new(false),
             required: AtomicBool::new(false),
+            prefix_blocker: AtomicBool::new(false),
             waiters: std::sync::atomic::AtomicU32::new(0),
             back_ptr: std::sync::atomic::AtomicUsize::new(0),
             moved: Condvar::new(),
@@ -2199,12 +2209,32 @@ fn largest_first() -> bool {
     })
 }
 
+// Only target a cut one completion away, with actual work left to overlap.
+// A clean, already finished prefix can go straight to the normal stream path.
+fn prefix_blocker(slots: &[Option<Arc<Recording>>]) -> Option<&Arc<Recording>> {
+    let i = slots.iter().position(|s| s.as_ref().is_some_and(|r| !r.done()))?;
+    let blocker = slots[i].as_ref()?;
+    if i != 0 && !blocker.has_stream_hazard() {
+        return None;
+    }
+    let mut unfinished = false;
+    for slot in &slots[i + 1..] {
+        let rec = slot.as_ref()?;
+        if rec.has_stream_hazard() {
+            return None;
+        }
+        unfinished |= !rec.done();
+    }
+    unfinished.then_some(blocker)
+}
+
 // Adapted from Tequila v0.2.0. Only reorder translation work, never the
 // submission slots. Cache each key once as workers advance during the sort.
 fn promote_pending(
     pending: &mut [Arc<Recording>],
     queue: &Mutex<ReadyQueue>,
     by_size: bool,
+    blocker: Option<&Arc<Recording>>,
 ) -> (Option<Arc<Recording>>, usize) {
     if by_size && pending.len() > 1 {
         pending.sort_by_cached_key(|r| std::cmp::Reverse(r.remaining_work()));
@@ -2222,8 +2252,15 @@ fn promote_pending(
             promoted.push(r);
         }
     }
+    // Keep the size ordering of pending for the normal drain. Only READY
+    // needs the blocker first, and removing it consumes the preference.
+    if let Some(target) = blocker
+        && let Some(i) = promoted.iter().position(|r| Arc::ptr_eq(r, target))
+    {
+        promoted[..=i].rotate_right(1);
+    }
     let mut ordered = promoted.into_iter();
-    let first = ordered.next();
+    let first = if blocker.is_none() { ordered.next() } else { None };
     let remaining = ordered.len();
     for r in ordered.rev() {
         ready.queue.push_front(r);
@@ -2480,8 +2517,17 @@ impl SubmittedBatch {
     /// Returns the length `k` (`1 <= k < total_lists`) of a contiguous prefix
     /// of lists that are already finished translating and safe to stream ahead
     /// of the still-translating tail (`VODKA_THIN_STREAM_SUBMIT=1`).
-    pub(crate) fn ready_prefix_for_stream(&self) -> Option<usize> {
-        self.ready_prefix_for_stream_with(stream_submit())
+    pub(crate) fn ready_prefix_for_stream(&self, prefix_sched: bool) -> Option<usize> {
+        let ready = self.ready_prefix_for_stream_with(prefix_sched || stream_submit());
+        if ready.is_some() || !prefix_sched || self.has_duplicate || self.merged {
+            return ready;
+        }
+        // Only help the blocker. wait uses the same exclusive READY claim as
+        // the drain, or waits for its owner. Revalidate the full cut once.
+        if let Some(target) = prefix_blocker(&self.slots) {
+            target.wait(true);
+        }
+        self.ready_prefix_for_stream_with(true)
     }
 
     fn ready_prefix_for_stream_with(&self, enabled: bool) -> Option<usize> {
@@ -2788,7 +2834,7 @@ impl SubmittedBatch {
 /// Closes all fronts in `lists`, marks incomplete recordings `required`,
 /// promotes queued work, and wakes idle workers without yet blocking on
 /// in-flight translations.
-pub(crate) fn submit_begin(lists: &[This]) -> SubmittedBatch {
+pub(crate) fn submit_begin(lists: &[This], prefix_sched: bool) -> SubmittedBatch {
     let thin_t0 = std::time::Instant::now();
     let threshold = trace_us();
     let prioritize = early_priority();
@@ -2885,7 +2931,15 @@ pub(crate) fn submit_begin(lists: &[This]) -> SubmittedBatch {
         }
         // Claim the first (largest) queued recording and leave the rest at the
         // front of `READY` for workers, waking any idle workers immediately.
-        let (first, wake) = promote_pending(&mut pending, &READY, by_size);
+        let blocker = if prefix_sched && !has_duplicate && !merged {
+            prefix_blocker(&slots)
+        } else {
+            None
+        };
+        if let Some(target) = blocker {
+            target.prefix_blocker.store(true, Release);
+        }
+        let (first, wake) = promote_pending(&mut pending, &READY, by_size, blocker);
         wake_workers(wake);
         first_inline = first;
     }
@@ -2917,7 +2971,7 @@ pub(crate) fn submit_begin(lists: &[This]) -> SubmittedBatch {
 /// largest-first to the front of [`READY`], wakes idle workers, and lets the
 /// submitting thread steal & translate queued work before waiting on in-flight lists.
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
-    submit_begin(lists).finish()
+    submit_begin(lists, false).finish()
 }
 
 /// Before the title rewrites a global block's table (once a frame): while the
@@ -4038,7 +4092,7 @@ mod scheduler_tests {
                 queue: VecDeque::from([other.clone(), tie.clone(), small.clone(), big.clone()]),
                 idle: 4,
             });
-            let (first, wake) = promote_pending(&mut pending, &queue, by_size);
+            let (first, wake) = promote_pending(&mut pending, &queue, by_size, None);
             let first = first.unwrap();
             assert_eq!(wake, 2);
             let expected = if by_size { [&big, &tie, &small] } else { [&small, &big, &tie] };
@@ -4067,7 +4121,7 @@ mod scheduler_tests {
             queue: VecDeque::from([tiny_one_chunk.clone(), heavy_one_chunk.clone(), multi_chunk.clone()]),
             idle: 1,
         });
-        let (first, wake) = promote_pending(&mut pending, &queue, true);
+        let (first, wake) = promote_pending(&mut pending, &queue, true, None);
         assert!(Arc::ptr_eq(&first.unwrap(), &multi_chunk));
         // 2 remaining promoted items, but only 1 idle worker -> wake == 1.
         assert_eq!(wake, 1);
@@ -4148,6 +4202,43 @@ mod scheduler_tests {
         for expected in [&a, &b, &c, &d] {
             assert!(Arc::ptr_eq(&take_ready(&mut fifo, false, true).unwrap(), expected));
         }
+    }
+
+    #[test]
+    fn prefix_sched_uses_opt_in_stream_parser() {
+        for raw in [None, Some("0"), Some("false"), Some("unknown")] {
+            assert!(!parse_stream_submit(raw));
+        }
+        assert!(parse_stream_submit(Some("1")));
+        assert!(parse_stream_submit(Some(" On ")));
+    }
+
+    #[test]
+    fn prefix_preference_leaves_tail_largest_first() {
+        let [first, mid, big] = std::array::from_fn(|_| job(true));
+        mid.handed_words.store(20, Release);
+        big.handed_words.store(100, Release);
+        let mut pending = [first.clone(), mid.clone(), big.clone()];
+        let slots = pending.clone().map(Some);
+        let target = prefix_blocker(&slots).unwrap();
+        assert!(Arc::ptr_eq(target, &first));
+        assert!(prefix_blocker(&slots[..1]).is_none());
+        assert!(prefix_blocker(&[Some(first.clone()), None, Some(big.clone())]).is_none());
+        big.prelude_hazard.store(HAZARD_STREAM, Release);
+        assert!(prefix_blocker(&slots).is_none());
+        big.prelude_hazard.store(0, Release);
+        target.prefix_blocker.store(true, Release);
+        let queue = Mutex::new(ReadyQueue { queue: VecDeque::from(pending.clone()), idle: 3 });
+        let (inline, wake) = promote_pending(&mut pending, &queue, true, Some(target));
+        assert!(inline.is_none());
+        assert_eq!(wake, 3);
+        let mut ready = held(&queue);
+        assert!(Arc::ptr_eq(ready.queue.front().unwrap(), &first));
+        for expected in [&first, &big, &mid] {
+            assert!(Arc::ptr_eq(&take_required(&mut ready.queue, true).unwrap(), expected));
+        }
+        first.done.store(true, Release);
+        assert!(prefix_blocker(&slots).is_none());
     }
 
     #[test]

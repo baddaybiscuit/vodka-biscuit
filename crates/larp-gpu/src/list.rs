@@ -3288,10 +3288,14 @@ pub(crate) fn thin_stream_submit_v2() -> bool {
     thin::stream_submit_v2()
 }
 
+pub(crate) fn thin_prefix_sched() -> bool {
+    thin::prefix_sched()
+}
+
 /// Begins a thin-list submission without blocking yet, allowing `queue::execute`
 /// to stream a finished prefix under `VODKA_THIN_STREAM_SUBMIT=1`.
-pub(crate) fn thin_submit_begin(lists: &[This]) -> thin::SubmittedBatch {
-    thin::submit_begin(lists)
+pub(crate) fn thin_submit_begin(lists: &[This], prefix_sched: bool) -> thin::SubmittedBatch {
+    thin::submit_begin(lists, prefix_sched)
 }
 
 /// Before the title rewrites a global block's table (the caller lets one

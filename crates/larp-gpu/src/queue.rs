@@ -822,15 +822,21 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // already-translated prefixes immediately while remaining lists finish
         // translating on workers.
         let stream_v2 = crate::list::thin_stream_submit_v2();
+        // An outstanding pipe call is a conservative proxy for existing lead.
+        // V2 already owns its multi-prefix drain and uses different hazard rules.
+        let prefix_sched = !stream_v2
+            && crate::list::thin_prefix_sched()
+            && crate::submitahead::pipe_on()
+            && !crate::submitahead::busy();
         if crate::list::thin_on()
-            && (crate::list::thin_stream_submit() || stream_v2)
+            && (crate::list::thin_stream_submit() || stream_v2 || prefix_sched)
             && !this.is_null()
             && !crate::submitahead::on()
             && crate::host::late()
             && crate::queues::for_kind(queue(this).kind) == 0
             && lists.len() >= 2
         {
-            let mut batch = crate::list::thin_submit_begin(lists);
+            let mut batch = crate::list::thin_submit_begin(lists, prefix_sched);
             if stream_v2 {
                 let mut streamed_all: Vec<This> = Vec::new();
                 let mut streamed_pieces = 0usize;
@@ -901,7 +907,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
                 }
                 return;
             }
-            if let Some(k) = batch.ready_prefix_for_stream()
+            if let Some(k) = batch.ready_prefix_for_stream(prefix_sched)
                 && lock(&queue(this).held).is_empty()
             {
                 let prefix = batch.take_prefix(k);
