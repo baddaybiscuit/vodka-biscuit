@@ -388,7 +388,7 @@ const TURBO_PRESET_ENV: &[(&str, &str)] = &[
     ("LARP_SUBRENDER_WORKERS", "5"),
     ("LARP_HEAP_DIRECT", "1"),
     ("LARP_OBJECT_DIRECT", "1"),
-    ("LARP_SEND_AS_PREPARED_MIN_WEIGHT", "128"),
+    ("VODKA_SENDPREP_SPLIT_LOW", "1"),
     ("LARP_THIN_EARLY_PRIORITY", "1"),
     ("LARP_THIN_LARGEST_FIRST", "1"),
     ("VODKA_DIRECT_ALLOC", "1"),
@@ -407,6 +407,7 @@ const TURBO_PRESET_ENV: &[(&str, &str)] = &[
     ("VODKA_PRUNE_CROSS_QUEUE_WAITS", "1"),
     ("VODKA_COMPUTE_HIGH_PRIO", "1"),
     ("VODKA_RTAS_OPT_V2", "1"),
+    ("VODKA_PRUNE_TEX_CROSS_QUEUE", "1"),
 ];
 
 fn apply_turbo_preset(child: &mut Command, has_user_env: impl Fn(&str) -> bool) {
