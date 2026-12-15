@@ -259,6 +259,11 @@ converted by hand, as `6d7fe7745ab9c6d8`'s was.
 
 ## Compiling
 
+`VODKA_HOT_SHADER_OPT=1` enables the radial-depth pixel replacement
+`bff8660bf8e29c26`. It requires promoted resource bindings. The build
+compiles and stages it with the other replacements, and the loader skips
+the shader and its binding declarations by default.
+
 The program's build compiles this folder into `target/shader-replace/` and copies the `.views` declarations
 and `.interface` files there (`apps/larp/build.rs`, which says when a file is compiled and with which
 dxc and flags), so `cargo build` of the program is enough and a file that fails fails the build. A launch

@@ -650,10 +650,11 @@ fn retired(name: &str) -> bool {
 }
 
 fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
-    read_with_mesh_opt(dir, bundled, mesh_replace_opt_enabled())
+    let hot_shader_opt = std::env::var("VODKA_HOT_SHADER_OPT").as_deref() == Ok("1");
+    read_with_options(dir, bundled, mesh_replace_opt_enabled(), hot_shader_opt)
 }
 
-fn read_with_mesh_opt(dir: &Path, bundled: bool, mesh_opt: bool) -> Result<Replacements, String> {
+fn read_with_options(dir: &Path, bundled: bool, mesh_opt: bool, hot_shader_opt: bool) -> Result<Replacements, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
     let entries = std::fs::read_dir(dir)
@@ -662,7 +663,10 @@ fn read_with_mesh_opt(dir: &Path, bundled: bool, mesh_opt: bool) -> Result<Repla
     for entry in entries {
         let entry = entry.map_err(|e| format!("reading {}: {e}", dir.display()))?;
         let path = entry.path();
-        if path.is_file() && !path.file_name().and_then(|n| n.to_str()).is_some_and(retired) {
+        let disabled = path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+            retired(name) || (!hot_shader_opt && name.starts_with("bff8660bf8e29c26.pixel."))
+        });
+        if path.is_file() && !disabled {
             paths.push(path);
         }
     }
@@ -2187,10 +2191,10 @@ mod tests {
         // Put a non-DXIL file in mesh-opt/ to verify refused handling does not panic.
         std::fs::write(dir.join("mesh-opt").join(&sample_name), b"not a dxil container").unwrap();
 
-        let off = super::read_with_mesh_opt(&dir, false, false).unwrap();
+        let off = super::read_with_options(&dir, false, false, false).unwrap();
         assert!(off.files.is_empty(), "default off must not load any mesh-opt or retired shaders");
 
-        let on_invalid = super::read_with_mesh_opt(&dir, false, true).unwrap();
+        let on_invalid = super::read_with_options(&dir, false, true, false).unwrap();
         assert!(on_invalid.files.is_empty(), "invalid container in mesh-opt/ must be refused");
 
         // Verify all 4 fixed mesh hashes are registered in MESH_OPT_KEYS.
