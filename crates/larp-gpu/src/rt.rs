@@ -4823,6 +4823,27 @@ const T_CHANGED: usize = 1;
 #[cfg(feature = "diagnostics")]
 const T_UNREADABLE: usize = 2;
 
+fn parse_rtas_async(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|value| {
+        ["1", "on", "true", "yes"].iter().any(|enabled| value.eq_ignore_ascii_case(enabled))
+    })
+}
+
+pub(crate) fn async_builds() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| parse_rtas_async(std::env::var("VODKA_RTAS_ASYNC").ok().as_deref()))
+}
+
+#[test]
+fn rtas_async_requires_an_explicit_enable() {
+    for raw in [None, Some(""), Some("0"), Some("OFF"), Some("invalid")] {
+        assert!(!parse_rtas_async(raw));
+    }
+    for raw in ["1", " ON ", "true", "YES"] {
+        assert!(parse_rtas_async(Some(raw)));
+    }
+}
+
 /// Records `jobs` on the host list of the title's list `list`: the decodes and instance
 /// passes, then the builds and the compacted sizes.
 fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
@@ -4831,11 +4852,11 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         return;
     }
     let Some(ready) = made() else { return };
-    let done = crate::list::with_recording(list as crate::object::This, |l, state| {
+    let done = crate::list::with_rt_recording(list as crate::object::This, |l, state, split| {
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
-        let passes = record_jobs(ready, l, jobs, rehydrate);
+        let passes = record_jobs(ready, l, jobs, rehydrate, split);
         if passes {
             // Our passes set the compute root signature and pipeline.
             state.host_compute_lost();
@@ -5078,7 +5099,13 @@ fn publish_builds(accepted: &mut Vec<AcceptedBuild<'_>>, into: &mut PublishedInt
 }
 
 /// [`record`] on the host list `l`; whether a pass of ours ran.
-fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
+fn record_jobs(
+    ready: &Ready,
+    l: &HostList,
+    mut jobs: Vec<Job>,
+    rehydrate: bool,
+    split: &mut Option<crate::list::RtSplit>,
+) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
     place_transforms(l, &mut jobs);
@@ -5555,6 +5582,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
+    let async_build = split.as_mut().and_then(|split| {
+        let build = split.build.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
+        split.used = true;
+        Some(build)
+    });
     // If a preparation pass started this batch, it already ordered prior
     // title work. The output transitions above order the decoded build inputs.
     let mut before = Vec::new();
@@ -5562,7 +5594,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // Unknown title inputs, prior traversals, scratch and position-pool reads.
         before.push(uav_barrier());
     }
-    if let Some(p) = &post {
+    if async_build.is_none()
+        && let Some(p) = &post
+    {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     }
     if !before.is_empty() {
@@ -5582,7 +5616,20 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // SAFETY: an open list, after the position copies and before any build.
         unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
     }
-    crate::cardzones::own(l, "layer: ray-tracing structure builds");
+    let build = async_build.as_ref().unwrap_or(&l4);
+    if let Some(build) = &async_build
+        && let Some(p) = &post
+    {
+        // SAFETY: the post-build buffer starts in common on the compute queue.
+        unsafe {
+            build.ResourceBarrier(&[transition(
+                &p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
+        l.keep(&p.resource);
+    }
+    let build_host = split.as_ref().filter(|split| split.used).map_or(l, |split| &split.build);
+    crate::cardzones::own(build_host, "layer: ray-tracing structure builds");
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
     unsafe {
@@ -5606,7 +5653,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     scratch_size,
                 )
             }) {
-                l4.ResourceBarrier(&build_barriers_with_scratch(
+                build.ResourceBarrier(&build_barriers_with_scratch(
                     &build_resources,
                     scratch.as_ref(),
                     &title_scratch_resources,
@@ -5617,7 +5664,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 DestBuffer: post_gpu + 8 * u64::from(s.index),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
-            l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            build.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
         // Also order the shared position/instance pool, counters, title scratch
         // and later title writes to inputs read here, including on rehydrate.
@@ -5625,10 +5672,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         if let Some(p) = &post {
             after.push(transition(&p.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
         }
-        l4.ResourceBarrier(&after);
+        build.ResourceBarrier(&after);
     }
     recording.attach(l);
-    give_sizes(l, post.as_ref(), &jobs, &descs);
+    // The post-build buffer decays at the compute submission boundary and
+    // promotes to COPY_SOURCE if the continuation copies out a size.
+    let sizes = split.as_ref().filter(|split| split.used).map_or(l, |split| {
+        split.resume.note_gpu_work();
+        &split.resume
+    });
+    give_sizes(sizes, post.as_ref(), &jobs, &descs);
     if let Some(scratch) = &scratch {
         l.keep(scratch);
     }
