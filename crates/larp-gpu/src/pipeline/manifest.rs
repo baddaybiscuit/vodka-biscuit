@@ -61,6 +61,10 @@ const RECORD: usize = 32;
 /// diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
     "VODKA_DESC_BATCH_CMP",
+    "VODKA_TLAS_FAST_TRACE",
+    "VODKA_HEAP_NOT_ZEROED",
+    "VODKA_SMT_TOPOLOGY",
+    "VODKA_ANISO_CAP",
     // Profile storage is independent of pipeline descriptions. The actual
     // post-processing settings are hashed separately in identity_now.
     "LARP_DATA_DIR",
@@ -998,6 +1002,14 @@ mod tests {
             "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");
+        }
+    }
+
+    #[test]
+    fn batch_one_switches_are_runtime_only() {
+        for key in ["VODKA_TLAS_FAST_TRACE", "VODKA_HEAP_NOT_ZEROED", "VODKA_SMT_TOPOLOGY", "VODKA_ANISO_CAP"] {
+            assert!(RUNTIME_ONLY.contains(&key));
+            assert!(!affects_blobs(OsStr::new(key)));
         }
     }
 

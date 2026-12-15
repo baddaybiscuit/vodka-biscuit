@@ -4052,6 +4052,7 @@ fn split_part_bits(kind: ExecKind) -> (u32, u32) {
 /// split roles / profiling cleanly, release each split part's in-flight bit
 /// after its last signal, and feed the live dynamic EMA LPT table.
 extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> u64 {
+    larp_gpu::topology::recorder();
     let base = LPT_BASE.load(Ordering::Relaxed);
     let mut kind = ExecKind::default();
     let mut ema_slot: Option<usize> = None;
@@ -4227,7 +4228,7 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
     let want_p11_split = p11_split_enabled();
     let want_light_boost = lighting_boost_enabled();
     let want_rt_boost = rt_phase_boost_enabled();
-    let want_exec = want_lpt || want_light_split || want_p11_split || want_light_boost || want_rt_boost || lighting_prof_enabled();
+    let want_exec = larp_gpu::topology::enabled() || want_lpt || want_light_split || want_p11_split || want_light_boost || want_rt_boost || lighting_prof_enabled();
     if !want_exec {
         tracing::info!("subrender LPT/splits: all features disabled by environment");
         return;

@@ -55,7 +55,7 @@ impl Fields {
             // Tequila 94e3ef8: leave LARP_MIP_BIAS to the shared host policy.
             MipLODBias: self.bias,
             MaxAnisotropy: if aniso {
-                self.anisotropy.clamp(1, 16)
+                capped(reduction << 7 | filter, self.anisotropy.clamp(1, 16))
             } else {
                 1
             },
@@ -110,4 +110,36 @@ mod tests {
             }
         }
     }
+}
+
+fn parse_cap(value: Option<&str>) -> Option<u32> {
+    Some(value?.trim().parse::<i64>().ok()?.clamp(1, 16) as u32)
+}
+
+fn apply_cap(filter: u32, requested: u32, cap: Option<u32>) -> u32 {
+    // D3D12 filter bit 6 selects anisotropy, reduction mode 1 is comparison.
+    if filter & 0x40 != 0 && (filter >> 7) & 3 != 1 {
+        requested.min(cap.unwrap_or(requested))
+    } else {
+        requested
+    }
+}
+
+pub(crate) fn capped(filter: u32, requested: u32) -> u32 {
+    static CAP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    apply_cap(filter, requested, *CAP.get_or_init(|| parse_cap(std::env::var("VODKA_ANISO_CAP").ok().as_deref())))
+}
+
+#[test]
+fn anisotropy_cap_excludes_comparison() {
+    assert_eq!(parse_cap(None), None);
+    assert_eq!(parse_cap(Some("bad")), None);
+    assert_eq!(parse_cap(Some("0")), Some(1));
+    assert_eq!(parse_cap(Some("99")), Some(16));
+    let cap = parse_cap(Some(" 4 "));
+    assert_eq!(apply_cap(0x55, 16, None), 16);
+    assert_eq!(apply_cap(0x55, 16, cap), 4);
+    assert_eq!(apply_cap(0x55, 2, cap), 2);
+    assert_eq!(apply_cap(0xd5, 16, cap), 16);
+    assert_eq!(apply_cap(0x15, 16, cap), 16);
 }

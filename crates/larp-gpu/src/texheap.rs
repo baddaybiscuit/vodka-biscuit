@@ -89,7 +89,20 @@ fn narrow_search() -> bool {
     crate::perf_flags::env_bool(&ON, "LARP_TEXHEAP_FAST_SEARCH", "placed textures' heap search narrowed")
 }
 
+fn texture_heap_flag(enabled: bool) -> u32 {
+    // Matches LARP_D3D12MA_NOT_ZEROED in shim.cpp.
+    if enabled { 4 } else { 0 }
+}
+
+#[test]
+fn dedicated_texture_heaps_opt_in() {
+    for (value, flag) in [(None, 0), (Some("0"), 0), (Some("yes"), 0), (Some("1"), 4)] {
+        assert_eq!(texture_heap_flag(crate::perf_flags::opt_in(value)), flag);
+    }
+}
+
 fn allocator_flags() -> u32 {
+    texture_heap_flag(crate::perf_flags::heap_not_zeroed()) |
     u32::from(info_cache()) * INFO_CACHE | u32::from(narrow_search()) * NARROW_SEARCH
 }
 

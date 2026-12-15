@@ -4296,7 +4296,9 @@ fn fast_trace_flags(top: bool, flags: u32) -> u32 {
         Some("all" | "blas") => FastTraceMode::All,
         _ => FastTraceMode::Default,
     });
-    fast_trace_flags_with(top, flags, mode, rtas_opt_on())
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let keep = *KEEP.get_or_init(|| crate::perf_flags::opt_in(std::env::var("VODKA_TLAS_FAST_TRACE").ok().as_deref()));
+    fast_trace_flags_with(top, flags, mode, rtas_opt_on() && !keep)
 }
 
 /// Adapted from iceboerg00/larp-amd 5414ec2 via VGLALALA/vodka-rdna 6b35050
@@ -5800,6 +5802,11 @@ mod uav_barrier_tests {
         let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
         let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
 
+        for (value, expected) in [(None, fast_build), (Some("0"), fast_build), (Some("1"), fast_trace)] {
+            let suppress = !crate::perf_flags::opt_in(value);
+            assert_eq!(fast_trace_flags_with(true, fast_build, FastTraceMode::Default, suppress), expected);
+            assert_eq!(fast_trace_flags_with(false, fast_build, FastTraceMode::Default, suppress), fast_build);
+        }
         // Default off: TLAS is promoted to PREFER_FAST_TRACE.
         assert_eq!(fast_trace_flags_with(true, fast_build, FastTraceMode::Default, false), fast_trace);
         // Enabled: TLAS keeps PREFER_FAST_BUILD.
