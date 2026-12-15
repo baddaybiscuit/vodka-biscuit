@@ -48,6 +48,34 @@ fn split_readback() -> bool {
     *ON.get_or_init(|| parse_env_bool(std::env::var("VODKA_SENDPREP_SPLIT_READBACK").ok().as_deref()))
 }
 
+/// Default-off opt-in (`VODKA_SENDPREP_STARVED_SPLIT=1`) that gates sendprep
+/// splitting on the host queue having low in-flight depth (`<= starved_depth`),
+/// skipping unnecessary splits when the GPU already has plenty of queued work.
+/// Composes with `VODKA_SENDPREP_SPLIT_LOW=1`.
+fn starved_split() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_env_bool(std::env::var("VODKA_SENDPREP_STARVED_SPLIT").ok().as_deref()))
+}
+
+fn parse_starved_depth(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&d| (1..=4).contains(&d))
+        .unwrap_or(2)
+}
+
+/// Maximum in-flight queue depth at which `VODKA_SENDPREP_STARVED_SPLIT=1`
+/// still splits a submission (`VODKA_SENDPREP_STARVED_DEPTH`, 1..=4, default 2).
+fn starved_depth() -> u64 {
+    static DEPTH: OnceLock<u64> = OnceLock::new();
+    *DEPTH.get_or_init(|| parse_starved_depth(std::env::var("VODKA_SENDPREP_STARVED_DEPTH").ok().as_deref()))
+}
+
+/// Returns `true` when `VODKA_SENDPREP_STARVED_SPLIT=1` should skip splitting
+/// because the queue already has more than `max_depth` uncompleted submissions.
+fn should_skip_split_for_depth(enabled: bool, depth: u64, max_depth: u64) -> bool {
+    enabled && depth > max_depth
+}
+
 fn resolve_min_weight(env_val: Option<&str>, logical_threads: usize, low: bool) -> u64 {
     env_val
         .and_then(|v| v.trim().parse().ok())
@@ -97,6 +125,8 @@ fn mode() -> u8 {
                 min_weight = min_weight(),
                 split_low = split_low(),
                 split_readback = split_readback(),
+                starved_split = starved_split(),
+                starved_depth = starved_depth(),
                 "send as prepared: {}",
                 if m == REPORT {
                     "groups planned and timed, behaviour unchanged"
@@ -628,6 +658,9 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         add(SMALL, 1);
         return false;
     }
+    if should_skip_split_for_depth(starved_split(), host.queue_depth(queue), starved_depth()) {
+        return false;
+    }
     let threshold = min_weight();
     if quick_weight(lists, threshold) < threshold {
         add(SMALL, 1);
@@ -1076,6 +1109,44 @@ mod tests {
         run_lists[1].run = true;
         // Planned cut is at index 2; retaining <= 1 leaves [0]; fallback cut at 1 sees run -> Whole.
         assert_eq!(cut_bounds_with_options(&run_lists, 2, 256, false, true, || Some(1)), Cuts::Whole);
+    }
+
+    #[test]
+    fn starved_split_switch_depth_parsing_and_gating() {
+        // VODKA_SENDPREP_STARVED_SPLIT defaults off (uses parse_env_bool).
+        assert!(!parse_env_bool(None));
+        assert!(!parse_env_bool(Some("0")));
+        assert!(parse_env_bool(Some("1")));
+
+        // VODKA_SENDPREP_STARVED_DEPTH defaults to 2, accepts 1..=4, rejects 0 / >4 / invalid.
+        assert_eq!(parse_starved_depth(None), 2);
+        assert_eq!(parse_starved_depth(Some("")), 2);
+        assert_eq!(parse_starved_depth(Some("0")), 2);
+        assert_eq!(parse_starved_depth(Some("5")), 2);
+        assert_eq!(parse_starved_depth(Some("abc")), 2);
+        assert_eq!(parse_starved_depth(Some("1")), 1);
+        assert_eq!(parse_starved_depth(Some("2")), 2);
+        assert_eq!(parse_starved_depth(Some("3")), 3);
+        assert_eq!(parse_starved_depth(Some("4")), 4);
+
+        // When disabled, never skips splitting regardless of queue depth.
+        assert!(!should_skip_split_for_depth(false, 0, 2));
+        assert!(!should_skip_split_for_depth(false, 2, 2));
+        assert!(!should_skip_split_for_depth(false, 10, 2));
+
+        // When enabled, splits when depth <= max_depth (queue close to dry),
+        // and skips splitting when depth > max_depth (GPU already has queued work).
+        assert!(!should_skip_split_for_depth(true, 0, 2));
+        assert!(!should_skip_split_for_depth(true, 1, 2));
+        assert!(!should_skip_split_for_depth(true, 2, 2));
+        assert!(should_skip_split_for_depth(true, 3, 2));
+        assert!(should_skip_split_for_depth(true, 8, 2));
+
+        // Respects custom max_depth.
+        assert!(!should_skip_split_for_depth(true, 1, 1));
+        assert!(should_skip_split_for_depth(true, 2, 1));
+        assert!(!should_skip_split_for_depth(true, 4, 4));
+        assert!(should_skip_split_for_depth(true, 5, 4));
     }
 }
 
