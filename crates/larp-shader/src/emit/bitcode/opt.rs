@@ -68,6 +68,20 @@ use amd_branches::AmdBranches;
 #[cfg(test)]
 thread_local! {
     static TEST_VGPR_LICM_CAP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_LOAD_DISTANCE: std::cell::Cell<Option<Option<usize>>> = const { std::cell::Cell::new(None) };
+    static TEST_RAW_CONTAINMENT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+const DEFAULT_LOAD_DISTANCE_MAX: usize = 32;
+const RAW_CONTAINMENT_MAX_DIST: usize = 64;
+
+fn parse_env_bool(val: &str) -> bool {
+    matches!(val.trim(), "1" | "true" | "TRUE" | "on" | "ON")
+}
+
+fn parse_load_distance_max(val: Option<&str>) -> usize {
+    val.and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_LOAD_DISTANCE_MAX)
 }
 
 /// `VODKA_VGPR_LICM_CAP=1`: avoids hoisting cheap single-cycle integer ALU / casts out of
@@ -82,7 +96,47 @@ pub(crate) fn vgpr_licm_cap() -> bool {
     *ON.get_or_init(|| {
         std::env::var("VODKA_VGPR_LICM_CAP")
             .ok()
-            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"))
+            .is_some_and(|v| parse_env_bool(&v))
+    })
+}
+
+/// `VODKA_L_LOAD_DISTANCE=1`: refuses merging a raw load component in
+/// `coalesce_raw_loads` when doing so pulls it across more than
+/// `VODKA_L_LOAD_DISTANCE_MAX` (default 32) intervening instructions or across
+/// an intervening texture/sample operation. Default off; included in
+/// `crate::SWITCHES`.
+pub(crate) fn load_distance_limit() -> Option<usize> {
+    #[cfg(test)]
+    if let Some(v) = TEST_LOAD_DISTANCE.get() {
+        return v;
+    }
+    static LIMIT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let on = std::env::var("VODKA_L_LOAD_DISTANCE")
+            .ok()
+            .is_some_and(|v| parse_env_bool(&v));
+        if !on {
+            return None;
+        }
+        let max_dist = parse_load_distance_max(std::env::var("VODKA_L_LOAD_DISTANCE_MAX").ok().as_deref());
+        Some(max_dist)
+    })
+}
+
+/// `VODKA_L_RAW_CONTAINMENT=1`: in the same basic block, reuses `extractvalue`
+/// lanes from an earlier wider raw SRV vector load when a later nearby scalar
+/// or pair raw SRV load is wholly covered by it. Default off; included in
+/// `crate::SWITCHES`.
+pub(crate) fn raw_containment_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_RAW_CONTAINMENT.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VODKA_L_RAW_CONTAINMENT")
+            .ok()
+            .is_some_and(|v| parse_env_bool(&v))
     })
 }
 
@@ -814,6 +868,9 @@ impl Module {
             self.merge(passes & (REUSE | FIXED));
         }
         if passes & (LOADS | DEAD) == (LOADS | DEAD) {
+            if raw_containment_enabled() {
+                self.reuse_contained_raw_loads();
+            }
             self.narrow_raw_loads();
         }
         if passes & DEAD != 0 {
@@ -5364,10 +5421,22 @@ impl Module {
         reached
     }
 
+    fn is_texture_or_sample_op(&self, inst_id: u32) -> bool {
+        let Op::Call(f, _) = &self.insts[inst_id as usize].op else {
+            return false;
+        };
+        let name = self.funcs[*f as usize].name.as_str();
+        name.starts_with("dx.op.sample")
+            || name.starts_with("dx.op.textureLoad")
+            || name.starts_with("dx.op.textureGather")
+            || name.starts_with("dx.op.calculateLOD")
+    }
+
     /// Merges contiguous non-overlapping raw-buffer SRV `rawBufferLoad` calls in
     /// the same block and memory region (up to 4 dwords, `mask = 1/3/7`) into a
     /// single wide load placed at the earliest load in the run.
     fn coalesce_raw_loads(&mut self) -> bool {
+        let dist_limit = load_distance_limit();
         let mut repl_extract: FxHashMap<(u32, u32), (V, u32)> = FxHashMap::default();
         let mut only_extract_uses = vec![true; self.insts.len()];
         for blk in &self.blocks {
@@ -5488,6 +5557,20 @@ impl Module {
             if by_key.is_empty() {
                 continue;
             }
+            let tex_prefix: Vec<usize> = if dist_limit.is_some() {
+                let mut prefix = Vec::with_capacity(body_len + 1);
+                prefix.push(0);
+                let mut count = 0usize;
+                for pos in 0..body_len {
+                    if self.is_texture_or_sample_op(self.blocks[b].body[pos]) {
+                        count += 1;
+                    }
+                    prefix.push(count);
+                }
+                prefix
+            } else {
+                Vec::new()
+            };
             let mut removed = vec![false; body_len];
             let mut insertions: Vec<(usize, u32)> = Vec::new();
             for (_, mut cands) in by_key {
@@ -5500,6 +5583,8 @@ impl Module {
                     let run_start = cands[i].off;
                     let mut run = vec![cands[i].clone()];
                     let mut cur_end = run_start.saturating_add(4 * cands[i].width);
+                    let mut run_min_pos = cands[i].pos;
+                    let mut run_max_pos = cands[i].pos;
                     let mut j = i + 1;
                     while j < cands.len() && cur_end - run_start < 16 {
                         if let Some(new_end) = cands[j].off.checked_add(4 * cands[j].width)
@@ -5507,6 +5592,17 @@ impl Module {
                             && cands[j].off <= cur_end + 4
                             && new_end - run_start <= 16
                         {
+                            if let Some(max_dist) = dist_limit {
+                                let cand_min = run_min_pos.min(cands[j].pos);
+                                let cand_max = run_max_pos.max(cands[j].pos);
+                                let intervening = cand_max.saturating_sub(cand_min + 1);
+                                let has_tex = tex_prefix[cand_max] > tex_prefix[cand_min];
+                                if intervening > max_dist || has_tex {
+                                    break;
+                                }
+                                run_min_pos = cand_min;
+                                run_max_pos = cand_max;
+                            }
                             cur_end = new_end;
                             run.push(cands[j].clone());
                             j += 1;
@@ -5628,6 +5724,159 @@ impl Module {
                 new_body.push(ins_id);
             }
             self.blocks[b].body = new_body;
+        }
+        if !repl_extract.is_empty() {
+            for inst in &mut self.insts {
+                if let Op::Extract(V::Inst(src), k) = inst.op
+                    && let Some(&(new_v, new_k)) = repl_extract.get(&(src, k))
+                {
+                    inst.op = Op::Extract(new_v, new_k);
+                }
+            }
+        }
+        any_changed
+    }
+
+    /// `VODKA_L_RAW_CONTAINMENT=1`: in the same basic block, when a later
+    /// scalar or pair raw SRV load is wholly covered by an earlier wider raw
+    /// SRV vector load (identical handle, element type, proven non-wrapping
+    /// byte interval, valid in-bounds, unchanged memory epoch without
+    /// intervening writes/barriers, non-UAV/non-volatile/non-status, nearby
+    /// within distance cap), reuses the corresponding `extractvalue` lanes
+    /// instead of issuing a redundant load.
+    fn reuse_contained_raw_loads(&mut self) -> bool {
+        let max_dist = load_distance_limit().unwrap_or(RAW_CONTAINMENT_MAX_DIST);
+        let mut repl_extract: FxHashMap<(u32, u32), (V, u32)> = FxHashMap::default();
+        let mut only_extract_uses = vec![true; self.insts.len()];
+        for blk in &self.blocks {
+            for &p in &blk.phis {
+                for_each_operand(&self.insts[p as usize].op, |v| {
+                    if let V::Inst(id) = v {
+                        only_extract_uses[id as usize] = false;
+                    }
+                });
+            }
+            for &id in &blk.body {
+                if matches!(self.insts[id as usize].op, Op::Extract(V::Inst(_), 0..=3)) {
+                    continue;
+                }
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(src) = v {
+                        only_extract_uses[src as usize] = false;
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(id), _, _)) = blk.term {
+                only_extract_uses[id as usize] = false;
+            }
+        }
+        let effects = self.effects();
+
+        #[derive(Clone, Copy)]
+        struct EarlierLoad {
+            pos: usize,
+            inst: u32,
+            off: u32,
+            width: u32,
+        }
+
+        let mut any_changed = false;
+        let num_blocks = self.blocks.len();
+        for b in 0..num_blocks {
+            let body_len = self.blocks[b].body.len();
+            let mut active: BTreeMap<(V, Vec<V>, bool, u32), Vec<EarlierLoad>> = BTreeMap::new();
+            let mut removed = vec![false; body_len];
+            for pos in 0..body_len {
+                let id = self.blocks[b].body[pos];
+                if self.class(&effects, id) == Effect::Writes || self.barrier_mode(id).is_some() {
+                    active.clear();
+                    continue;
+                }
+                let Some((f, args, _)) = self.raw_srv_load(id) else {
+                    continue;
+                };
+                if !only_extract_uses[id as usize] {
+                    continue;
+                }
+                let [_, handle, index, elem_off, mask_v, align_v] = args else {
+                    continue;
+                };
+                if !matches!(
+                    elem_off,
+                    V::Const(c) if matches!(self.consts[*c as usize].1, Const::Undef)
+                ) {
+                    continue;
+                }
+                if self.int_k(*align_v) != Some((32, 4)) {
+                    continue;
+                }
+                let Some((8, mask_bits)) = self.int_k(*mask_v) else {
+                    continue;
+                };
+                let width = match mask_bits {
+                    1 => 1,
+                    3 => 2,
+                    7 => 3,
+                    15 => 4,
+                    _ => continue,
+                };
+                let Some((terms, off, clamped_2gb)) = self.raw_load_terms_offset(*index) else {
+                    continue;
+                };
+                if !terms.is_empty() && off >= 0x1000_0000 {
+                    continue;
+                }
+                let Some(_) = off.checked_add(4 * width) else {
+                    continue;
+                };
+                let key = (*handle, terms, clamped_2gb, f);
+                if width <= 2
+                    && let Some(prev_list) = active.get(&key)
+                {
+                    let found = prev_list.iter().rev().find_map(|prev| {
+                        if prev.width <= width {
+                            return None;
+                        }
+                        let intervening = pos.saturating_sub(prev.pos + 1);
+                        if intervening > max_dist {
+                            return None;
+                        }
+                        if off < prev.off || (off - prev.off) % 4 != 0 {
+                            return None;
+                        }
+                        let lane_base = (off - prev.off) / 4;
+                        if lane_base.checked_add(width).is_some_and(|end| end <= prev.width) {
+                            Some((prev.inst, lane_base))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((prev_inst, lane_base)) = found {
+                        for k in 0..width {
+                            repl_extract.insert((id, k), (V::Inst(prev_inst), lane_base + k));
+                        }
+                        removed[pos] = true;
+                        any_changed = true;
+                        continue;
+                    }
+                }
+                if width >= 2 {
+                    active.entry(key).or_default().push(EarlierLoad {
+                        pos,
+                        inst: id,
+                        off,
+                        width,
+                    });
+                }
+            }
+            if removed.iter().any(|&r| r) {
+                let old_body = std::mem::take(&mut self.blocks[b].body);
+                self.blocks[b].body = old_body
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(pos, id)| (!removed[pos]).then_some(id))
+                    .collect();
+            }
         }
         if !repl_extract.is_empty() {
             for inst in &mut self.insts {
@@ -13835,5 +14084,232 @@ mod pr3145_tests {
             .any(|&id| matches!(&s.m.insts[id as usize].op, Op::Call(f, args) if s.m.funcs[*f as usize].name == "dx.op.unary.f32" && s.m.int_value(args[0]) == Some(7)));
         assert!(!has_binary_f32, "med3(x, 0.0, 1.0) should collapse all FMin/FMax calls");
         assert!(has_sat, "med3(x, 0.0, 1.0) should fold to Saturate(x)");
+    }
+
+    #[test]
+    fn wave_l1_env_parsing_and_cache_key_switches() {
+        assert!(parse_env_bool("1"));
+        assert!(parse_env_bool("true"));
+        assert!(parse_env_bool("TRUE"));
+        assert!(parse_env_bool("on"));
+        assert!(parse_env_bool(" ON "));
+        assert!(!parse_env_bool("0"));
+        assert!(!parse_env_bool("false"));
+        assert!(!parse_env_bool(""));
+
+        assert_eq!(parse_load_distance_max(None), 32);
+        assert_eq!(parse_load_distance_max(Some("48")), 48);
+        assert_eq!(parse_load_distance_max(Some(" 24 ")), 24);
+        assert_eq!(parse_load_distance_max(Some("not-a-number")), 32);
+
+        assert!(crate::SWITCHES.contains(&"VODKA_L_LOAD_DISTANCE"));
+        assert!(crate::SWITCHES.contains(&"VODKA_L_LOAD_DISTANCE_MAX"));
+        assert!(crate::SWITCHES.contains(&"VODKA_L_RAW_CONTAINMENT"));
+    }
+
+    #[test]
+    fn load_distance_refuses_distant_or_texture_separated_coalesce() {
+        let build_distant = || {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let b = s.entry;
+            let h = s.root_srv_handle(3);
+            let undef = s.m.undef(s.t.i32);
+            let k4 = s.m.i32(4);
+            let k32 = s.m.i32(32);
+            let k36 = s.m.i32(36);
+            let m1 = s.m.i8(1);
+            let ptr = s.m.global("out", s.t.f32, 3);
+            let k1 = s.m.f32(1.0f32.to_bits());
+
+            let l0 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, k32, undef, m1, k4]);
+            let mut acc = s.m.extract(b, l0, 0);
+            for _ in 0..8 {
+                acc = s.m.bin(b, Bin::Add, acc, k1);
+            }
+            let l1 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, k36, undef, m1, k4]);
+            let e1 = s.m.extract(b, l1, 0);
+            let sum = s.m.bin(b, Bin::Add, acc, e1);
+            s.m.store(b, ptr, sum);
+            s.m.terminate(b, Term::Ret);
+            s
+        };
+
+        let count_raw_loads = |m: &Module| -> usize {
+            m.blocks
+                .iter()
+                .flat_map(|blk| blk.body.iter())
+                .filter(|&&id| matches!(&m.insts[id as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.rawBufferLoad.f32"))
+                .count()
+        };
+
+        // Default off: coalesces distant loads into 1 wide load.
+        TEST_LOAD_DISTANCE.set(Some(None));
+        let mut s_off = build_distant();
+        s_off.m.coalesce_raw_loads();
+        assert_eq!(count_raw_loads(&s_off.m), 1);
+
+        // Enabled with max_dist=4: refuses merging across 9 intervening insts.
+        TEST_LOAD_DISTANCE.set(Some(Some(4)));
+        let mut s_on = build_distant();
+        s_on.m.coalesce_raw_loads();
+        assert_eq!(count_raw_loads(&s_on.m), 2);
+
+        // Enabled with max_dist=32: allows merging across 9 intervening ALU insts.
+        TEST_LOAD_DISTANCE.set(Some(Some(32)));
+        let mut s_near = build_distant();
+        s_near.m.coalesce_raw_loads();
+        assert_eq!(count_raw_loads(&s_near.m), 1);
+
+        // Intervening texture sample op: refused even when distance is tiny.
+        let mut s_tex = crate::emit::shader::Shader::new(false);
+        let b = s_tex.entry;
+        let h = s_tex.root_srv_handle(3);
+        let undef = s_tex.m.undef(s_tex.t.i32);
+        let k4 = s_tex.m.i32(4);
+        let k32 = s_tex.m.i32(32);
+        let k36 = s_tex.m.i32(36);
+        let m1 = s_tex.m.i8(1);
+        let ptr = s_tex.m.global("out", s_tex.t.f32, 3);
+        let l0 = s_tex.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s_tex.t.res_ret, 139, &[h, k32, undef, m1, k4]);
+        let e0 = s_tex.m.extract(b, l0, 0);
+        let _sample = s_tex.op(b, "sample.f32", Attr::ReadOnly, s_tex.t.res_ret, 60, &[h]);
+        let l1 = s_tex.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s_tex.t.res_ret, 139, &[h, k36, undef, m1, k4]);
+        let e1 = s_tex.m.extract(b, l1, 0);
+        let sum = s_tex.m.bin(b, Bin::Add, e0, e1);
+        s_tex.m.store(b, ptr, sum);
+        s_tex.m.terminate(b, Term::Ret);
+        TEST_LOAD_DISTANCE.set(Some(Some(32)));
+        s_tex.m.coalesce_raw_loads();
+        assert_eq!(count_raw_loads(&s_tex.m), 2, "must refuse coalesce across intervening texture sample");
+
+        TEST_LOAD_DISTANCE.set(None);
+    }
+
+    #[test]
+    fn raw_containment_reuses_extract_from_wider_srv_load() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let b = s.entry;
+        let h = s.root_srv_handle(3);
+        let undef = s.m.undef(s.t.i32);
+        let k4 = s.m.i32(4);
+        let k32 = s.m.i32(32);
+        let k36 = s.m.i32(36);
+        let k40 = s.m.i32(40);
+        let m1 = s.m.i8(1);
+        let m3 = s.m.i8(3);
+        let m15 = s.m.i8(15);
+        let ptr = s.m.global("out", s.t.f32, 3);
+
+        // Earlier 4-dword wide load at [32, 48).
+        let wide = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, k32, undef, m15, k4]);
+        let w0 = s.m.extract(b, wide, 0);
+        // Later scalar load at 40 (lane 2 of wide) and pair load at [36, 44) (lanes 1..2 of wide).
+        let scalar = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, k40, undef, m1, k4]);
+        let es = s.m.extract(b, scalar, 0);
+        let pair = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, k36, undef, m3, k4]);
+        let ep0 = s.m.extract(b, pair, 0);
+        let ep1 = s.m.extract(b, pair, 1);
+
+        let s0 = s.m.bin(b, Bin::Add, w0, es);
+        let s1 = s.m.bin(b, Bin::Add, ep0, ep1);
+        let sum = s.m.bin(b, Bin::Add, s0, s1);
+        s.m.store(b, ptr, sum);
+        s.m.terminate(b, Term::Ret);
+
+        TEST_RAW_CONTAINMENT.set(Some(true));
+        let changed = s.m.reuse_contained_raw_loads();
+        TEST_RAW_CONTAINMENT.set(None);
+
+        assert!(changed);
+        let raw_loads: usize = s.m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| matches!(&s.m.insts[id as usize].op, Op::Call(f, _) if s.m.funcs[*f as usize].name == "dx.op.rawBufferLoad.f32"))
+            .count();
+        assert_eq!(raw_loads, 1, "contained scalar and pair loads should be eliminated");
+        assert!(matches!(s.m.op_of(es), Some(Op::Extract(src, 2)) if *src == wide));
+        assert!(matches!(s.m.op_of(ep0), Some(Op::Extract(src, 1)) if *src == wide));
+        assert!(matches!(s.m.op_of(ep1), Some(Op::Extract(src, 2)) if *src == wide));
+    }
+
+    #[test]
+    fn raw_containment_rejects_uav_barrier_and_oob() {
+        // 1. Intervening barrier rejects containment.
+        {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let b = s.entry;
+            let h = s.root_srv_handle(3);
+            let undef = s.m.undef(s.t.i32);
+            let k4 = s.m.i32(4);
+            let k32 = s.m.i32(32);
+            let k36 = s.m.i32(36);
+            let m1 = s.m.i8(1);
+            let m15 = s.m.i8(15);
+            let k1 = s.m.i32(1);
+            let ptr = s.m.global("out", s.t.f32, 3);
+
+            let wide = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, k32, undef, m15, k4]);
+            let w0 = s.m.extract(b, wide, 0);
+            let _bar = s.op(b, "barrier", Attr::NoDuplicate, s.t.void, 80, &[k1]);
+            let scalar = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, k36, undef, m1, k4]);
+            let es = s.m.extract(b, scalar, 0);
+            let sum = s.m.bin(b, Bin::Add, w0, es);
+            s.m.store(b, ptr, sum);
+            s.m.terminate(b, Term::Ret);
+
+            assert!(!s.m.reuse_contained_raw_loads(), "barrier must prevent containment");
+        }
+
+        // 2. Out-of-bounds tail (pair [36, 44) not wholly within pair [32, 40)) rejects containment.
+        {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let b = s.entry;
+            let h = s.root_srv_handle(3);
+            let undef = s.m.undef(s.t.i32);
+            let k4 = s.m.i32(4);
+            let k32 = s.m.i32(32);
+            let k36 = s.m.i32(36);
+            let m3 = s.m.i8(3);
+            let ptr = s.m.global("out", s.t.f32, 3);
+
+            let wide = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, k32, undef, m3, k4]);
+            let w0 = s.m.extract(b, wide, 0);
+            let oob_pair = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, k36, undef, m3, k4]);
+            let ep1 = s.m.extract(b, oob_pair, 1);
+            let sum = s.m.bin(b, Bin::Add, w0, ep1);
+            s.m.store(b, ptr, sum);
+            s.m.terminate(b, Term::Ret);
+
+            assert!(!s.m.reuse_contained_raw_loads(), "OOB tail must prevent containment");
+        }
+
+        // 3. UAV handle (ResourceProperties kind != 11) rejects containment.
+        {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let b = s.entry;
+            let p0 = s.m.i32((1 << 12) | 11);
+            let p1 = s.m.i32(0);
+            let props_ty = s.m.named_struct("dx.types.ResourceProperties", vec![s.t.i32, s.t.i32]);
+            let uav_props = s.m.aggregate(props_ty, &[p0, p1]);
+            let raw_h = s.root_srv_handle(3);
+            let uav_h = s.op(b, "annotateHandle", Attr::ReadNone, s.t.handle, 216, &[raw_h, uav_props]);
+            let undef = s.m.undef(s.t.i32);
+            let k4 = s.m.i32(4);
+            let k32 = s.m.i32(32);
+            let k36 = s.m.i32(36);
+            let m1 = s.m.i8(1);
+            let m15 = s.m.i8(15);
+            let ptr = s.m.global("out", s.t.f32, 3);
+
+            let wide = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[uav_h, k32, undef, m15, k4]);
+            let w0 = s.m.extract(b, wide, 0);
+            let scalar = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[uav_h, k36, undef, m1, k4]);
+            let es = s.m.extract(b, scalar, 0);
+            let sum = s.m.bin(b, Bin::Add, w0, es);
+            s.m.store(b, ptr, sum);
+            s.m.terminate(b, Term::Ret);
+
+            assert!(!s.m.reuse_contained_raw_loads(), "UAV handle must prevent containment");
+        }
     }
 }
