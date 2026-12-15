@@ -1652,6 +1652,8 @@ fn corner_index_mask() -> u32 {
 thread_local! {
     static NATIVE_BOUNDS_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static INLINE_SHIFTS_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static PS_ABORT_NO_KILL_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static SMART_LOOP_BOUNDS_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether `VODKA_NATIVE_BOUNDS=1` is enabled (default off): on native Windows
@@ -1681,6 +1683,64 @@ pub fn inline_shifts() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VODKA_INLINE_SHIFTS").is_some_and(|v| v == "1"))
+}
+
+/// Whether `VODKA_PS_ABORT_NO_KILL=1` is enabled (default off): in pixel
+/// shaders whose console `DB_SHADER_CONTROL` does not enable kill (`KILL_ENABLE
+/// == 0`, no `EXEC_ON_HIER_FAIL`/`EXEC_ON_NOOP`, no `quad_mask`), omit the
+/// synthetic `dx.op.discard(true)` in `Lower::abort_block` so DXIL does not
+/// mark the shader as using discard and hardware Early-Z / Hi-Z stays enabled.
+/// Included in [`crate::SWITCHES`].
+#[inline]
+pub fn ps_abort_no_kill() -> bool {
+    #[cfg(test)]
+    if let Some(v) = PS_ABORT_NO_KILL_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VODKA_PS_ABORT_NO_KILL").is_some_and(|v| v == "1"))
+}
+
+/// Whether `VODKA_SMART_LOOP_BOUNDS=1` is enabled (default off): widen
+/// [`counted::Counted::passes`] to recognize provably bounded loops (bit-scan /
+/// bit-clearing `m & (m - 1)`, `m >> k`, `ff1`+clear loops bounded by 32/64
+/// iterations, and masked/clamped uniform upper-bound scalar loops) so
+/// synthetic `LOOP_LIMIT` counter PHIs and abort branches are elided cleanly.
+/// Included in [`crate::SWITCHES`].
+#[inline]
+pub fn smart_loop_bounds() -> bool {
+    #[cfg(test)]
+    if let Some(v) = SMART_LOOP_BOUNDS_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VODKA_SMART_LOOP_BOUNDS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+pub(crate) fn with_ps_abort_no_kill<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = PS_ABORT_NO_KILL_OVERRIDE.with(|c| c.replace(Some(on)));
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            PS_ABORT_NO_KILL_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _guard = Guard(prev);
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn with_smart_loop_bounds<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = SMART_LOOP_BOUNDS_OVERRIDE.with(|c| c.replace(Some(on)));
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SMART_LOOP_BOUNDS_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _guard = Guard(prev);
+    f()
 }
 
 #[cfg(test)]

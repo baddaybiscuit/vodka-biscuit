@@ -3726,6 +3726,23 @@ pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
         && !outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
 }
 
+/// Whether a pixel shader's `abort_block` can return cleanly without emitting
+/// `dx.op.discard(true)` (`VODKA_PS_ABORT_NO_KILL=1`): requires a pixel shader
+/// without `quad_mask` whose console `DB_SHADER_CONTROL` has `KILL_ENABLE`
+/// (bit 6), `EXEC_ON_HIER_FAIL` (bit 10), and `EXEC_ON_NOOP` (bit 11) clear.
+pub(super) fn ps_abort_without_discard_for(pixel: bool, io: &StageIo) -> bool {
+    if !pixel || !super::ps_abort_no_kill() || QUAD_MASK.get() {
+        return false;
+    }
+    const KILL_ENABLE: u32 = 1 << 6;
+    const EXEC_ON_HIER_FAIL: u32 = 1 << 10;
+    const EXEC_ON_NOOP: u32 = 1 << 11;
+    let StageIo::Ps { db_shader_control, .. } = *io else {
+        return false;
+    };
+    db_shader_control & (KILL_ENABLE | EXEC_ON_HIER_FAIL | EXEC_ON_NOOP) == 0
+}
+
 impl<'a> Lower<'a> {
     fn new(
         x: &'a Parts<'a>,
@@ -16456,13 +16473,17 @@ impl<'a> Lower<'a> {
         over
     }
 
+    fn ps_abort_without_discard(&self) -> bool {
+        ps_abort_without_discard_for(self.s.pixel, &self.x.native.io)
+    }
+
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
     fn abort_block(&mut self) -> usize {
         if let Some(a) = self.abort {
             return a;
         }
         let a = self.s.m.new_block();
-        if self.s.pixel {
+        if self.s.pixel && !self.ps_abort_without_discard() {
             let t = self.s.m.bool(true);
             self.s
                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
@@ -17739,5 +17760,57 @@ mod wave64_lds_audit_tests {
         assert!(batch_fits_lds(8000, 64));
         assert!(!batch_fits_lds(8000, 65));
         assert!(!batch_fits_lds(u32::MAX, 1));
+    }
+}
+
+#[cfg(test)]
+mod ps_abort_no_kill_tests {
+    use super::*;
+
+    fn ps_io(db_shader_control: u32) -> StageIo {
+        StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control,
+            cb_shader_mask: 0xf,
+            patches: vec![],
+        }
+    }
+
+    #[test]
+    fn switch_defaults_off_and_is_in_cache_key_switches() {
+        assert!(
+            crate::SWITCHES.contains(&"VODKA_PS_ABORT_NO_KILL"),
+            "VODKA_PS_ABORT_NO_KILL must be in SWITCHES for shader cache isolation"
+        );
+        assert!(
+            !super::super::ps_abort_no_kill(),
+            "VODKA_PS_ABORT_NO_KILL must default off"
+        );
+    }
+
+    #[test]
+    fn ps_abort_no_kill_respects_switch_kill_enable_and_quad_mask() {
+        let clean = ps_io(0);
+        let kill = ps_io(1 << 6);
+        let exec_hier = ps_io(1 << 10);
+        let exec_noop = ps_io(1 << 11);
+
+        // Default off: always false
+        super::super::with_ps_abort_no_kill(false, || {
+            assert!(!ps_abort_without_discard_for(true, &clean));
+        });
+
+        // Enabled: true only for clean non-kill PS without quad_mask
+        super::super::with_ps_abort_no_kill(true, || {
+            assert!(ps_abort_without_discard_for(true, &clean));
+            assert!(!ps_abort_without_discard_for(false, &clean));
+            assert!(!ps_abort_without_discard_for(true, &kill));
+            assert!(!ps_abort_without_discard_for(true, &exec_hier));
+            assert!(!ps_abort_without_discard_for(true, &exec_noop));
+            with_quad_mask(|| {
+                assert!(!ps_abort_without_discard_for(true, &clean));
+            });
+        });
     }
 }
