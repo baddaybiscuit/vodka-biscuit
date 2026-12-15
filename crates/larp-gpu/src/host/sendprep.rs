@@ -38,6 +38,16 @@ fn split_low() -> bool {
     *ON.get_or_init(|| parse_env_bool(std::env::var("VODKA_SENDPREP_SPLIT_LOW").ok().as_deref()))
 }
 
+/// Default-off opt-in (`VODKA_SENDPREP_SPLIT_READBACK=1`) for splitting
+/// prefix lists that occur strictly before a texture readback, while keeping
+/// the readback list and its dependent suffix intact in the final group so
+/// readback ordering and visibility are preserved. Composes with
+/// `VODKA_SENDPREP_SPLIT_LOW=1`.
+fn split_readback() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_env_bool(std::env::var("VODKA_SENDPREP_SPLIT_READBACK").ok().as_deref()))
+}
+
 fn resolve_min_weight(env_val: Option<&str>, logical_threads: usize, low: bool) -> u64 {
     env_val
         .and_then(|v| v.trim().parse().ok())
@@ -86,6 +96,7 @@ fn mode() -> u8 {
                 parts = parts(),
                 min_weight = min_weight(),
                 split_low = split_low(),
+                split_readback = split_readback(),
                 "send as prepared: {}",
                 if m == REPORT {
                     "groups planned and timed, behaviour unchanged"
@@ -394,8 +405,10 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
         (line.written.clone(), line.by_copy.clone())
     };
     let mut textures = TextureWrites::new();
+    let mut tex_ends = smallvec::SmallVec::<[usize; 32]>::with_capacity(lists.len());
     let sums: Vec<Summary> = lists.iter().zip(&hosts).map(|(&list, hosts)| {
         let mut summary = summary(hosts, Some((&written, &by_copy)), &mut textures);
+        tex_ends.push(textures.len());
         // Keep setup syncs in the first group because they order the whole
         // submission behind earlier work on the other queue.
         summary.run |= crate::list::has_setup_sync(list);
@@ -403,9 +416,14 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
     }).collect();
     // Check at the last planning step under host.submitted, after releasing
     // line and every deferred lock. Never hold the registry across submit.
-    let cuts = cut_bounds_with_mode(&sums, parts(), threshold, split_low(), || {
-        crate::copyback::buffers::will_copy(&textures)
-    });
+    let cuts = cut_bounds_with_options(
+        &sums,
+        parts(),
+        threshold,
+        split_low(),
+        split_readback(),
+        || crate::copyback::buffers::first_copy_list(&textures, &tex_ends),
+    );
     Plan { cuts, hosts: counts, summaries: sums }
 }
 
@@ -428,6 +446,19 @@ fn cut_bounds_with(
     cut_bounds_with_mode(sums, groups, threshold, false, will_copy)
 }
 
+#[cfg(test)]
+fn cut_bounds_with_mode(
+    sums: &[Summary],
+    groups: usize,
+    threshold: u64,
+    low: bool,
+    will_copy: impl FnOnce() -> bool,
+) -> Cuts {
+    cut_bounds_with_options(sums, groups, threshold, low, false, || {
+        will_copy().then_some(0)
+    })
+}
+
 fn cut_target(total: u64, remaining: usize, first_cut: bool, low: bool) -> u64 {
     if low && first_cut {
         (total >> 2).max(1)
@@ -436,12 +467,13 @@ fn cut_target(total: u64, remaining: usize, first_cut: bool, low: bool) -> u64 {
     }
 }
 
-fn cut_bounds_with_mode(
+fn cut_bounds_with_options(
     sums: &[Summary],
     groups: usize,
     threshold: u64,
     low: bool,
-    will_copy: impl FnOnce() -> bool,
+    allow_readback_prefix: bool,
+    first_readback: impl FnOnce() -> Option<usize>,
 ) -> Cuts {
     let n = sums.len();
     let total: u64 = sums.iter().map(|s| s.weight).sum();
@@ -497,9 +529,32 @@ fn cut_bounds_with_mode(
     if bounds.len() == 1 {
         return Cuts::Fallback;
     }
-    if will_copy() {
-        add(CUT_READBACK, 1);
-        return Cuts::Whole;
+    if let Some(readback_idx) = first_readback() {
+        if !allow_readback_prefix || readback_idx == 0 {
+            add(CUT_READBACK, 1);
+            return Cuts::Whole;
+        }
+        // `VODKA_SENDPREP_SPLIT_READBACK=1`: allow splitting prefix lists
+        // strictly before `readback_idx` (they have no readback themselves),
+        // while keeping `readback_idx` and its entire suffix intact in the
+        // final group so copyback runs behind the whole call.
+        bounds.retain(|&b| b <= readback_idx);
+        if bounds.len() == 1 {
+            // Planned cuts all landed after `readback_idx`; check whether
+            // cutting right before `readback_idx` is dependency-closed.
+            let prefix_weight: u64 = sums[..readback_idx].iter().map(|s| s.weight).sum();
+            if prefix_weight > 0 {
+                let mut p = Prefix::default();
+                p.take(&sums[..readback_idx]);
+                if rest_reason(&p, &sums[readback_idx..]).is_none() {
+                    bounds.push(readback_idx);
+                }
+            }
+        }
+        if bounds.len() == 1 {
+            add(CUT_READBACK, 1);
+            return Cuts::Whole;
+        }
     }
     bounds.push(n);
     Cuts::Split(bounds)
@@ -936,6 +991,67 @@ mod tests {
         // Setup sync / run in the last list blocks all cuts.
         lists[3].run = true;
         assert_eq!(cut_bounds_with_mode(&lists, 2, 16, true, || unreachable!()), Cuts::Fallback);
+    }
+
+    #[test]
+    fn split_readback_splits_prefix_strictly_before_readback_and_keeps_suffix_intact() {
+        let lists = [64, 64, 64, 64].map(|weight| Summary { weight, ..Summary::default() });
+        // Default off: any readback vetoes the whole call.
+        assert_eq!(cut_bounds_with_options(&lists, 2, 256, false, false, || Some(2)), Cuts::Whole);
+        // Opt-in on: readback at index 2 allows splitting [0..2] ahead of [2..4].
+        assert_eq!(
+            cut_bounds_with_options(&lists, 2, 256, false, true, || Some(2)),
+            Cuts::Split(vec![0, 2, 4])
+        );
+        // With 3 parts and readback at index 2, planned cuts [0, 1, 2] all precede 2.
+        assert_eq!(
+            cut_bounds_with_options(&lists, 3, 256, false, true, || Some(2)),
+            Cuts::Split(vec![0, 1, 2, 4])
+        );
+        // With 3 parts and readback at index 1, cut at 2 is dropped so list 1 and its
+        // suffix [1..4] stay together in the final group.
+        assert_eq!(
+            cut_bounds_with_options(&lists, 3, 256, false, true, || Some(1)),
+            Cuts::Split(vec![0, 1, 4])
+        );
+        // Even with 2 parts (normal target at index 2) and readback at index 1,
+        // fallback prefix cut at index 1 splits [0..1] ahead of [1..4].
+        assert_eq!(
+            cut_bounds_with_options(&lists, 2, 256, false, true, || Some(1)),
+            Cuts::Split(vec![0, 1, 4])
+        );
+        // Composes with VODKA_SENDPREP_SPLIT_LOW=1 (threshold 16, quarter first cut).
+        let low_lists = [4, 4, 4, 4].map(|weight| Summary { weight, ..Summary::default() });
+        assert_eq!(
+            cut_bounds_with_options(&low_lists, 2, 16, true, true, || Some(3)),
+            Cuts::Split(vec![0, 1, 4])
+        );
+        assert_eq!(
+            cut_bounds_with_options(&low_lists, 3, 16, true, true, || Some(1)),
+            Cuts::Split(vec![0, 1, 4])
+        );
+    }
+
+    #[test]
+    fn split_readback_never_splits_readback_list_zero_or_dependent_prefix() {
+        let lists = [64, 64, 64, 64].map(|weight| Summary { weight, ..Summary::default() });
+        // Readback in list 0 (or owed first-copy): no prefix before it -> Whole.
+        assert_eq!(cut_bounds_with_options(&lists, 2, 256, false, true, || Some(0)), Cuts::Whole);
+        assert_eq!(cut_bounds_with_options(&lists, 2, 16, true, true, || Some(0)), Cuts::Whole);
+
+        // Dependency between prefix [0..1] and readback list 1 blocks fallback cut at 1.
+        let mut dep_lists = [64, 64, 64, 64].map(|weight| Summary { weight, ..Summary::default() });
+        dep_lists[0].writes.push((1, 100, 200));
+        dep_lists[1].reads.push((2, 150, 180, K_HOST));
+        // Normal 2-part cut at index 2 is valid against [2..4], so planned bounds = [0, 2].
+        // Retaining <= 1 leaves [0], and fallback cut at 1 is rejected by rest_reason -> Whole.
+        assert_eq!(cut_bounds_with_options(&dep_lists, 2, 256, false, true, || Some(1)), Cuts::Whole);
+
+        // Setup sync / run in the readback list blocks any cut before it.
+        let mut run_lists = [64, 64, 64, 64].map(|weight| Summary { weight, ..Summary::default() });
+        run_lists[1].run = true;
+        // Planned cut is at index 2; retaining <= 1 leaves [0]; fallback cut at 1 sees run -> Whole.
+        assert_eq!(cut_bounds_with_options(&run_lists, 2, 256, false, true, || Some(1)), Cuts::Whole);
     }
 }
 
