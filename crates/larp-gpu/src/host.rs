@@ -13421,13 +13421,22 @@ impl HostList {
             && layout != crate::barriers::LAYOUT_UNORDERED_ACCESS
         {
             let depth_raw = copy.texture.as_raw() as usize;
+            let range = if twin_ranges_on() {
+                subresource_range(sub, copy.shape())
+            } else {
+                None
+            };
             if self.has_dirty(DIRTY_SYNCED_TWIN) {
-                self.lazy_twins
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .invalidate_depth(depth_raw);
+                let mut cache = self.lazy_twins.lock().unwrap_or_else(|e| e.into_inner());
+                match range {
+                    Some((mips, slices)) => cache.invalidate_depth_range(depth_raw, mips, slices),
+                    None => cache.invalidate_depth(depth_raw),
+                }
             }
-            with_cross_list_twins(|cache| cache.invalidate_depth(depth_raw));
+            with_cross_list_twins(|cache| match range {
+                Some((mips, slices)) => cache.invalidate_depth_range(depth_raw, mips, slices),
+                None => cache.invalidate_depth(depth_raw),
+            });
         }
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
@@ -18571,6 +18580,37 @@ fn work_after_command(work: u8, preserves_twin: impl FnOnce() -> bool) -> u8 {
     if work == GPU_TWIN_SYNCED && preserves_twin() { GPU_TWIN_SYNCED } else { GPU_COMMANDS }
 }
 
+/// Decodes a barrier subresource range `sub` against `shape = [mips, slices, planes]`
+/// into exact half-open `(mips, slices)` intervals when unambiguous.
+/// Returns `None` for invalid/out-of-bounds ranges or non-whole multi-plane ranges
+/// so callers conservatively fall back to full-resource invalidation.
+fn subresource_range(sub: [u32; 6], shape: [u32; 3]) -> Option<([u32; 2], [u32; 2])> {
+    let [mips, slices, planes] = shape;
+    if mips == 0 || slices == 0 {
+        return None;
+    }
+    let [first_mip, mip_count, first_slice, slice_count, first_plane, plane_count] = sub;
+    if sub == crate::barriers::WHOLE {
+        Some(([0, mips], [0, slices]))
+    } else if planes != 1 {
+        None
+    } else if mip_count == 0 {
+        // With NumMipLevels zero, the first field is a flat index.
+        let (mip, slice) = (first_mip % mips, first_mip / mips);
+        if slice >= slices {
+            return None;
+        }
+        Some(([mip, mip + 1], [slice, slice + 1]))
+    } else {
+        let end_mip = first_mip.checked_add(mip_count)?;
+        let end_slice = first_slice.checked_add(slice_count)?;
+        if end_mip > mips || end_slice > slices || slice_count == 0 || first_plane != 0 || plane_count != 1 {
+            return None;
+        }
+        Some(([first_mip, end_mip], [first_slice, end_slice]))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TwinSync {
     depth: usize,
@@ -18583,30 +18623,10 @@ impl TwinSync {
     fn for_copy(depth: usize, colour: usize, sub: [u32; 6], shape: [u32; 3], has_plane_pass: bool) -> Option<Self> {
         // Where there is also a depth plane pass, equality of the copied
         // stencil plane says nothing about the depth plane.
-        let [mips, slices, planes] = shape;
-        if has_plane_pass || mips == 0 || slices == 0 {
+        if has_plane_pass {
             return None;
         }
-        let [first_mip, mip_count, first_slice, slice_count, first_plane, plane_count] = sub;
-        let (mips, slices) = if sub == crate::barriers::WHOLE {
-            ([0, mips], [0, slices])
-        } else if planes != 1 {
-            return None;
-        } else if mip_count == 0 {
-            // With NumMipLevels zero, the first field is a flat index.
-            let (mip, slice) = (first_mip % mips, first_mip / mips);
-            if slice >= slices {
-                return None;
-            }
-            ([mip, mip + 1], [slice, slice + 1])
-        } else {
-            let end_mip = first_mip.checked_add(mip_count)?;
-            let end_slice = first_slice.checked_add(slice_count)?;
-            if end_mip > mips || end_slice > slices || slice_count == 0 || first_plane != 0 || plane_count != 1 {
-                return None;
-            }
-            ([first_mip, end_mip], [first_slice, end_slice])
-        };
+        let (mips, slices) = subresource_range(sub, shape)?;
         Some(Self { depth, colour, mips, slices })
     }
 
@@ -18640,6 +18660,20 @@ fn lazy_depth_twins_on() -> bool {
 fn lazy_depth_twins_v2_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VODKA_LAZY_DEPTH_TWINS_V2").is_some_and(|v| v == "1"))
+}
+
+fn parse_twin_ranges_env(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| v == "1")
+}
+
+/// Opt-in (`VODKA_L_TWIN_RANGES=1`, default off): composes with
+/// `VODKA_LAZY_DEPTH_TWINS=1` / `VODKA_LAZY_DEPTH_TWINS_V2=1` to track
+/// synchronized depth-twin validity per subresource/mip/slice range when exact
+/// view ranges are known, so a write to one disjoint mip or slice does not
+/// invalidate unaffected synchronized subresources.
+fn twin_ranges_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_twin_ranges_env(std::env::var_os("VODKA_L_TWIN_RANGES").as_deref()))
 }
 
 #[inline(always)]
@@ -18722,6 +18756,69 @@ impl LazyTwinCache {
     /// writable non-UAV layout (e.g. `DEPTH_STENCIL_WRITE`, `COPY_DEST`).
     fn invalidate_depth(&mut self, depth: usize) {
         self.entries.retain(|e| e.sync.depth != depth);
+    }
+
+    /// Invalidates only the subresource rectangle `(write_mips, write_slices)`
+    /// of `depth`, preserving disjoint synchronized mip/slice ranges
+    /// (`VODKA_L_TWIN_RANGES=1`). Partially overlapping entries are split into
+    /// their exact unaffected rectangular remainders (up to a bounded entry
+    /// cap, beyond which overlapping entries are conservatively dropped).
+    fn invalidate_depth_range(&mut self, depth: usize, write_mips: [u32; 2], write_slices: [u32; 2]) {
+        const MAX_SPLIT_ENTRIES: usize = 64;
+        let mut next = Vec::with_capacity(self.entries.len());
+        for entry in self.entries.drain(..) {
+            if entry.sync.depth != depth {
+                next.push(entry);
+                continue;
+            }
+            let [m0, m1] = entry.sync.mips;
+            let [s0, s1] = entry.sync.slices;
+            let om0 = m0.max(write_mips[0]);
+            let om1 = m1.min(write_mips[1]);
+            let os0 = s0.max(write_slices[0]);
+            let os1 = s1.min(write_slices[1]);
+            if om0 >= om1 || os0 >= os1 {
+                // Disjoint in mips or slices: completely unaffected.
+                next.push(entry);
+                continue;
+            }
+            if next.len() + 4 <= MAX_SPLIT_ENTRIES {
+                let make = |mips: [u32; 2], slices: [u32; 2]| LazyTwinEntry {
+                    sync: TwinSync {
+                        depth: entry.sync.depth,
+                        colour: entry.sync.colour,
+                        mips,
+                        slices,
+                    },
+                    in_uav: entry.in_uav,
+                };
+                if m0 < om0 {
+                    next.push(make([m0, om0], [s0, s1]));
+                }
+                if om1 < m1 {
+                    next.push(make([om1, m1], [s0, s1]));
+                }
+                if s0 < os0 {
+                    next.push(make([om0, om1], [s0, os0]));
+                }
+                if os1 < s1 {
+                    next.push(make([om0, om1], [os1, s1]));
+                }
+            }
+        }
+        self.entries = next;
+    }
+
+    /// Range-aware invalidation for a barrier subresource range `sub` on
+    /// `depth` with `shape = [mips, slices, planes]`. Conservatively falls
+    /// back to [`Self::invalidate_depth`] when the exact range is unknown or
+    /// covers multiple planes.
+    #[cfg(test)]
+    fn invalidate_depth_sub(&mut self, depth: usize, sub: [u32; 6], shape: [u32; 3]) {
+        match subresource_range(sub, shape) {
+            Some((mips, slices)) => self.invalidate_depth_range(depth, mips, slices),
+            None => self.invalidate_depth(depth),
+        }
     }
 
     /// Invalidates cached ranges for a texture written via `HostList::uses`
@@ -19011,6 +19108,101 @@ mod group_plan_tests {
         host_cross.record(b, false);
         host_cross.invalidate_depth(b.depth);
         assert!(!host_cross.skip_copy(b, true));
+    }
+
+    #[test]
+    fn lazy_depth_twins_ranges_env_parsing() {
+        use std::ffi::OsStr;
+        if std::env::var_os("VODKA_L_TWIN_RANGES").is_none() {
+            assert!(!twin_ranges_on());
+        }
+        assert!(!parse_twin_ranges_env(None));
+        assert!(!parse_twin_ranges_env(Some(OsStr::new(""))));
+        assert!(!parse_twin_ranges_env(Some(OsStr::new("0"))));
+        assert!(!parse_twin_ranges_env(Some(OsStr::new("true"))));
+        assert!(parse_twin_ranges_env(Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn lazy_depth_twins_ranges_disjoint_mip_and_slice_preservation() {
+        let shape = [4, 4, 1]; // 4 mips, 4 array slices, 1 plane
+        let whole = crate::barriers::WHOLE;
+        let pair = |sub| TwinSync::for_copy(10, 20, sub, shape, false).unwrap();
+        let other = TwinSync::for_copy(30, 40, whole, shape, false).unwrap();
+
+        // 1. Disjoint mips and slices recorded separately: writing one preserves the rest.
+        let mut cache = LazyTwinCache::default();
+        let m0_s0 = pair([0, 1, 0, 1, 0, 1]);
+        let m1_s0 = pair([1, 1, 0, 1, 0, 1]);
+        let m0_s2 = pair([0, 1, 2, 1, 0, 1]);
+        cache.record(m0_s0, false);
+        cache.record(m1_s0, false);
+        cache.record(m0_s2, false);
+        cache.record(other, false);
+
+        // Write only mip 0, slice 0.
+        cache.invalidate_depth_sub(10, [0, 1, 0, 1, 0, 1], shape);
+        assert!(!cache.skip_copy(m0_s0, true));
+        assert!(cache.skip_copy(m1_s0, false));
+        assert!(cache.skip_copy(m0_s2, false));
+        assert!(cache.skip_copy(other, false));
+
+        // 2. Whole-resource sync split on a partial subresource write (flat index: mip 1, slice 2 = 2*4 + 1 = 9).
+        let mut split_cache = LazyTwinCache::default();
+        split_cache.record(pair(whole), false);
+        split_cache.invalidate_depth_sub(10, [9, 0, 0, 0, 0, 0], shape);
+
+        // Written subresource (mip 1, slice 2) is invalidated.
+        assert!(!split_cache.skip_copy(pair([1, 1, 2, 1, 0, 1]), false));
+        // Disjoint mip (mip 0, all slices) and (mip 2..4, all slices) remain valid.
+        assert!(split_cache.skip_copy(pair([0, 1, 0, 4, 0, 1]), false));
+        assert!(split_cache.skip_copy(pair([2, 2, 0, 4, 0, 1]), false));
+        // Same mip, disjoint slices (slice 0..2 and slice 3) remain valid.
+        assert!(split_cache.skip_copy(pair([1, 1, 0, 2, 0, 1]), false));
+        assert!(split_cache.skip_copy(pair([1, 1, 3, 1, 0, 1]), false));
+    }
+
+    #[test]
+    fn lazy_depth_twins_ranges_conservative_full_invalidation() {
+        const DEPTH_WRITE: u32 = 0x10;
+        let shape = [4, 4, 1];
+        let whole = crate::barriers::WHOLE;
+        let pair = |sub| TwinSync::for_copy(10, 20, sub, shape, false).unwrap();
+        let other = TwinSync::for_copy(30, 40, whole, shape, false).unwrap();
+        let m0_s0 = pair([0, 1, 0, 1, 0, 1]);
+        let m2_s3 = pair([2, 1, 3, 1, 0, 1]);
+
+        let mut cache = LazyTwinCache::default();
+        // Full-resource WHOLE write invalidates all ranges of depth 10, keeps depth 30.
+        cache.record(m0_s0, false);
+        cache.record(m2_s3, false);
+        cache.record(other, false);
+        cache.invalidate_depth_sub(10, whole, shape);
+        assert!(!cache.skip_copy(m0_s0, false));
+        assert!(!cache.skip_copy(m2_s3, false));
+        assert!(cache.skip_copy(other, false));
+
+        // Unknown / out-of-bounds range falls back to full-resource invalidation.
+        cache.record(m0_s0, false);
+        cache.record(m2_s3, false);
+        cache.invalidate_depth_sub(10, [99, 0, 0, 0, 0, 0], shape);
+        assert!(!cache.skip_copy(m0_s0, false));
+        assert!(!cache.skip_copy(m2_s3, false));
+
+        // Multi-plane non-WHOLE range falls back to full-resource invalidation.
+        cache.record(m0_s0, false);
+        cache.record(m2_s3, false);
+        cache.invalidate_depth_sub(10, [0, 1, 0, 1, 0, 1], [4, 4, 2]);
+        assert!(!cache.skip_copy(m0_s0, false));
+        assert!(!cache.skip_copy(m2_s3, false));
+
+        // Unscoped write via on_use (e.g. ClearDepthStencilView / unknown view) invalidates whole resource.
+        cache.record(m0_s0, false);
+        cache.record(m2_s3, false);
+        cache.on_use(10, DEPTH_WRITE);
+        assert!(!cache.skip_copy(m0_s0, false));
+        assert!(!cache.skip_copy(m2_s3, false));
+        assert!(cache.skip_copy(other, false));
     }
 
     #[test]
