@@ -10670,11 +10670,13 @@ impl State {
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
             list.note_gpu_work();
+            let shading = self.begin_vrs(list);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            drop(shading);
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -10855,6 +10857,7 @@ impl State {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
             list.note_gpu_work();
+            let shading = self.begin_vrs(list);
             // SAFETY: an open list with everything set.
             unsafe {
                 if expand_rects {
@@ -10869,6 +10872,7 @@ impl State {
                         .DrawIndexedInstanced(indices, instances, first, base, first_instance)
                 }
             };
+            drop(shading);
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -11008,9 +11012,15 @@ impl State {
         };
         let hash = based.and(p.stages.first()).map(|stage| stage.shader.hash.as_str());
         let exempt = hash.and_then(crate::indirect::bounded)
-            .filter(|_| !water.is_some_and(|r| r.needs_split));
+            .filter(|_| !water.as_ref().is_some_and(|r| r.needs_split));
         let parts = based
             .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        let part_count = parts.map(|_| crate::host::sendprep::split_fit(|| {
+            if let Some(record) = &water {
+                return Some(record.max_groups);
+            }
+            self.final_gather_groups(p, hash?)
+        }));
         let (clamped, at, exec_kind, exec_stride) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -11064,8 +11074,13 @@ impl State {
                 }
             } else if parts.is_some() {
                 ran_compute = true;
-                crate::indirect::bound_split(list, (&args.buffer, offset), hash.unwrap_or_default())
-                    .map(|(b, o)| (Some(b), o, kind, stride))
+                crate::indirect::bound_split(
+                    list,
+                    (&args.buffer, offset),
+                    hash.unwrap_or_default(),
+                    part_count.unwrap_or(crate::indirect::SPLIT),
+                )
+                .map(|(b, o)| (Some(b), o, kind, stride))
             } else if kind == DISPATCH
                 && max != 0
                 && crate::indirect::guard_enabled()
@@ -11182,7 +11197,7 @@ impl State {
         let signature = &self.last_sig.2.as_ref().unwrap().0;
         if let Some((param, dword)) = parts {
             unsafe {
-                for part in 0..crate::indirect::SPLIT {
+                for part in 0..part_count.unwrap_or(crate::indirect::SPLIT) {
                     list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
                     list.list.ExecuteIndirect(signature, 1, bounded, at, None, 0);
@@ -11191,6 +11206,7 @@ impl State {
             }
             self.sent.forget(true, param);
         } else {
+            let _shading = matches!(kind, DRAW | INDEXED).then(|| self.begin_vrs(list));
             unsafe {
                 list.list.ExecuteIndirect(
                     signature,
@@ -14168,4 +14184,121 @@ mod promoted_stage_cache_tests {
             .lookup(0x5000, 0x9000, false, &state.graphics, &state.table_slots[0])
             .is_none());
     }
+}
+
+
+fn parse_vrs(value: Option<&str>) -> Option<D3D12_SHADING_RATE> {
+    match value?.trim() {
+        "1" | "2x1" => Some(D3D12_SHADING_RATE_2X1),
+        "1x2" => Some(D3D12_SHADING_RATE_1X2),
+        "2x2" => Some(D3D12_SHADING_RATE_2X2),
+        _ => None,
+    }
+}
+
+pub(crate) fn vrs_rate() -> Option<D3D12_SHADING_RATE> {
+    static RATE: std::sync::OnceLock<Option<D3D12_SHADING_RATE>> = std::sync::OnceLock::new();
+    *RATE.get_or_init(|| parse_vrs(std::env::var("VODKA_VRS").ok().as_deref()))
+}
+
+fn vrs_geometry(width: f32, height: f32, depth: usize, targets: &[usize]) -> bool {
+    width >= 1280.0 && height >= 720.0 && depth != 0 && targets.iter().filter(|&&t| t != 0).count() >= 2
+}
+
+struct ShadingRate(ID3D12GraphicsCommandList5);
+
+impl Drop for ShadingRate {
+    fn drop(&mut self) {
+        // SAFETY: scoped to one draw on the same open list.
+        unsafe { self.0.RSSetShadingRate(D3D12_SHADING_RATE_1X1, None) };
+    }
+}
+
+impl State {
+    // Each FinalGather tile occupies at least one DWORD and produces at most eight groups.
+    // Sum all possible input buffers rather than guessing a tile slot from the output resolution.
+    fn final_gather_groups(&self, pipeline: &HostPipeline, hash: &str) -> Option<u64> {
+        if !matches!(hash, "2dc364df5d3278b8" | "940c2635dc1312f4") {
+            return None;
+        }
+        let stage = pipeline.stages.first()?.translated();
+        if stage.replaced {
+            return None;
+        }
+        let mut bytes = 0u64;
+        for u in &stage.used {
+            if !matches!(u.kind, ResourceType::Srv | ResourceType::Uav) {
+                continue;
+            }
+            if u.root != RootType::Table {
+                return None;
+            }
+            let &Root::Table(table) = self.roots_ref(true).get(usize::from(u.slot))? else { return None };
+            let handle = table.checked_add(u64::from(u.table_offset_dwords) * 4)?;
+            let heap = self.heap_of(handle)?;
+            if heap.handle(heap.index(handle)?)? != handle {
+                return None;
+            }
+            let view = crate::descriptor::view(handle)?;
+            if view.is_buffer() {
+                let (_, len) = crate::descriptor::host::buffer_range(&view)?;
+                if len == 0 {
+                    return None;
+                }
+                bytes = bytes.checked_add(len)?;
+            } else {
+                // An unresolved buffer or null descriptor cannot establish a capacity.
+                match view {
+                    View::Shader(r, Some(d)) if r != 0 && d[1] > 1 => {}
+                    View::Unordered(r, _, Some(d)) if r != 0 && d[1] > 1 => {}
+                    _ => return None,
+                }
+            }
+        }
+        bytes.div_ceil(4).checked_mul(8)
+    }
+
+    fn begin_vrs(&self, list: &HostList) -> Option<ShadingRate> {
+        let rate = vrs_rate()?;
+        let [v] = self.viewports.as_slice() else { return None };
+        if !vrs_geometry(v.Width, v.Height, self.depth, &self.targets)
+            || !crate::pipeline::peek_host_pipeline(self.pipeline as This)?.vrs_safe
+        {
+            return None;
+        }
+        static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let device = &crate::host::host()?.device;
+        if !SUPPORTED.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+            // SAFETY: OPTIONS6 is paired with its exact writable structure.
+            unsafe {
+                device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS6,
+                    std::ptr::from_mut(&mut options).cast(),
+                    std::mem::size_of_val(&options) as u32,
+                ).is_ok() && options.VariableShadingRateTier.0 >= D3D12_VARIABLE_SHADING_RATE_TIER_1.0
+            }
+        }) {
+            return None;
+        }
+        let cmd = list.list.cast::<ID3D12GraphicsCommandList5>().ok()?;
+        // SAFETY: Tier 1 supports these base rates with default combiners.
+        unsafe { cmd.RSSetShadingRate(rate, None) };
+        Some(ShadingRate(cmd))
+    }
+}
+
+#[test]
+fn vrs_runtime_guards() {
+    assert_eq!(parse_vrs(None), None);
+    assert_eq!(parse_vrs(Some("0")), None);
+    assert_eq!(parse_vrs(Some("4x4")), None);
+    assert_eq!(parse_vrs(Some("1")), Some(D3D12_SHADING_RATE_2X1));
+    assert_eq!(parse_vrs(Some("2x1")), parse_vrs(Some("1")));
+    assert_eq!(parse_vrs(Some("1x2")), Some(D3D12_SHADING_RATE_1X2));
+    assert_eq!(parse_vrs(Some("2x2")), Some(D3D12_SHADING_RATE_2X2));
+    assert!(vrs_geometry(1280., 720., 1, &[2, 3]));
+    assert!(!vrs_geometry(640., 480., 1, &[2, 3]));
+    assert!(!vrs_geometry(1920., 1080., 0, &[2, 3]));
+    assert!(!vrs_geometry(1920., 1080., 1, &[]));
 }

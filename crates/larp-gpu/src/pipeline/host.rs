@@ -981,6 +981,7 @@ impl BindTrace {
 }
 
 pub(crate) struct HostPipeline {
+    pub(crate) vrs_safe: bool,
     pub(crate) bind_trace: Option<Box<BindTrace>>,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -1779,6 +1780,7 @@ impl HostPipeline {
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
+                vrs_safe: false,
                 bind_trace: BindTrace::new(name),
                 compute: true,
                 mesh: false,
@@ -1846,6 +1848,7 @@ impl HostPipeline {
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
+                vrs_safe: false,
                 bind_trace: BindTrace::new(name),
                 compute: false,
                 mesh: true,
@@ -1994,6 +1997,28 @@ impl HostPipeline {
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
         Some(HostPipeline {
+            vrs_safe: crate::draw::vrs_rate().is_some()
+                && g.is_depth_tested_geometry()
+                && g.targets.NumRenderTargets >= 2
+                && g.samples.Count == 1
+                && g.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ZERO
+                && matches!(g.depth.DepthFunc, D3D12_COMPARISON_FUNC_LESS | D3D12_COMPARISON_FUNC_GREATER
+                    | D3D12_COMPARISON_FUNC_LESS_EQUAL | D3D12_COMPARISON_FUNC_GREATER_EQUAL)
+                && !g.blend.AlphaToCoverageEnable.as_bool()
+                && !g.blend.RenderTarget.iter().any(|t| t.BlendEnable.as_bool())
+                && bound.get(1).is_some_and(|s| {
+                    let t = s.translated();
+                    t.ps_depth_only_safe && !t.replaced && !t.stores && !t.stores_by_address
+                        && !t.stores_images && t.host.root_uavs.is_empty()
+                        && !t.used.iter().any(|u| u.kind == larp_shader::native::ResourceType::Uav)
+                })
+                && dxils.get(1).and_then(|d| d.as_deref()).is_some_and(|bytes| {
+                    larp_shader::Container::parse(bytes).ok()
+                        .and_then(|ps| ps.part(larp_shader::FourCC::ISG1)
+                            .and_then(|p| parse_dxbc_sig(p.data))
+                            .map(|inputs| inputs.iter().all(|e| e.sys_val == 0 || e.rw_mask == 0)))
+                        .unwrap_or(false)
+                }),
             bind_trace: BindTrace::new(blob),
             compute: false,
             mesh: false,

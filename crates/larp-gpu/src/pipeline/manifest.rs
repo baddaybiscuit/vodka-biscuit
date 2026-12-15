@@ -61,6 +61,9 @@ const RECORD: usize = 32;
 /// diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
     "VODKA_DESC_BATCH_CMP",
+    "VODKA_VRS",
+    "VODKA_SPLIT_FIT",
+    "VODKA_BLAS_FAST_TRACE_FIT",
     "VODKA_TLAS_FAST_TRACE",
     "VODKA_HEAP_NOT_ZEROED",
     "VODKA_SMT_TOPOLOGY",
@@ -1002,6 +1005,14 @@ mod tests {
             "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");
+        }
+    }
+
+    #[test]
+    fn batch_two_switches_are_runtime_only() {
+        for key in ["VODKA_VRS", "VODKA_BLAS_FAST_TRACE_FIT", "VODKA_SPLIT_FIT"] {
+            assert!(RUNTIME_ONLY.contains(&key));
+            assert!(!affects_blobs(OsStr::new(key)));
         }
     }
 

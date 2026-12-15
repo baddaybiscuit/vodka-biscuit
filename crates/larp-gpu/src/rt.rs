@@ -3319,6 +3319,22 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         if let Some(mut job) = job(dest, d + 8) {
             job.posts = posts;
             size_job(ready, &mut job);
+            if blas_fit_enabled() && static_blas(job.top, job.flags) {
+                let original = (job.flags, job.info);
+                let promoted = fast_trace_flags_with(false, job.flags, FastTraceMode::All, false);
+                if promoted != job.flags {
+                    job.flags = promoted;
+                    size_job(ready, &mut job);
+                    // A later copy may target a pool slot sized for the original build (#66).
+                    // Keep its upper bound even if the current staging allocation is larger.
+                    let capacity = range_at(dest).map_or(0, |(_, bytes, _)| bytes);
+                    if !blas_fits(job.info.ResultDataMaxSizeInBytes, capacity, original.1.ResultDataMaxSizeInBytes)
+                        || job.info.ScratchDataSizeInBytes > original.1.ScratchDataSizeInBytes
+                    {
+                        (job.flags, job.info) = original;
+                    }
+                }
+            }
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
             // memory requirement for the output acceleration structure is the same as in the
             // input"), not a full build's: the title updates a compacted structure in the range
@@ -4266,6 +4282,37 @@ enum FastTraceMode {
     Off,
     Default,
     All,
+}
+
+fn blas_fit_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::perf_flags::opt_in(std::env::var("VODKA_BLAS_FAST_TRACE_FIT").ok().as_deref())
+            && !matches!(std::env::var("LARP_RT_FAST_TRACE").ok().as_deref().map(str::trim), Some("0" | "off"))
+    })
+}
+
+fn static_blas(top: bool, flags: u32) -> bool {
+    !top && flags & (PERFORM_UPDATE | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32) == 0
+}
+
+fn blas_fits(bytes: u64, capacity: u64, original: u64) -> bool {
+    bytes != 0 && bytes <= capacity.min(original)
+}
+
+#[test]
+fn blas_fast_trace_fit_guards() {
+    assert!(!crate::perf_flags::opt_in(None));
+    assert!(!crate::perf_flags::opt_in(Some("0")));
+    assert!(crate::perf_flags::opt_in(Some("1")));
+    assert!(static_blas(false, 0));
+    assert!(!static_blas(true, 0));
+    assert!(!static_blas(false, PERFORM_UPDATE));
+    assert!(!static_blas(false, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32));
+    assert!(blas_fits(256, 256, 256));
+    assert!(!blas_fits(257, 256, 512));
+    assert!(!blas_fits(257, 512, 256));
+    assert!(!blas_fits(0, 0, 0));
 }
 
 fn fast_trace_flags_with(top: bool, flags: u32, mode: FastTraceMode, rtas_opt: bool) -> u32 {

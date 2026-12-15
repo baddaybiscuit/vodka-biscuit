@@ -13,6 +13,7 @@ type Extent = (u64, u32);
 pub(super) struct FullRecord {
     pub address: u64,
     pub needs_split: bool,
+    pub max_groups: u64,
 }
 
 // The +0 record counts four 8x8 groups per active 16x16 tile. We know
@@ -148,7 +149,11 @@ impl State {
                 "water reflections: temporal resolve"
             );
         }
-        record.map(|address| FullRecord { address, needs_split: needs_split(written) })
+        record.map(|address| FullRecord {
+            address,
+            needs_split: needs_split(written),
+            max_groups: written.0.div_ceil(16).saturating_mul(u64::from(written.1.div_ceil(16))).saturating_mul(4),
+        })
     }
 }
 

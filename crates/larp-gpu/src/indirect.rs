@@ -193,7 +193,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if ((has_count & FINAL_GATHER) != 0 && given.y == 1u && given.z == 1u) {
             uint was;
             InterlockedMax(budget[3], given.x, was);
-            if (given.x > SPLIT * PART) {
+            uint issued = has_count >> 8u;
+            if (given.x > (issued == 0u ? SPLIT : issued) * PART) {
                 InterlockedAdd(budget[4], 1u, was);
             }
         }
@@ -580,12 +581,15 @@ pub(crate) fn bound_split(
     list: &HostList,
     src: (&ID3D12Resource, u64),
     hash: &str,
+    parts: u32,
 ) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, PART_BYTES as u32, 1);
     validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
     let (dst, at) = list.indirect_slot(SPLIT_BYTES)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, split_flags(hash)).then_some((dst, at))
+    // Diagnostics use the existing GPU overflow counter against the issued limit.
+    let flags = split_flags(hash) | if cfg!(feature = "diagnostics") && parts < SPLIT { parts << 8 } else { 0 };
+    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, flags).then_some((dst, at))
 }
 
 /// Bits of the clamp's `has_count`.
@@ -1353,7 +1357,7 @@ mod tests {
         // SAFETY: the mapped upload buffer holds one dispatch record.
         unsafe { data.cast::<[u32; 3]>().write_unaligned(given) };
         let clamp = host.new_list().unwrap();
-        let (dst, at) = bound_split(&clamp, (&src, 0), hash).unwrap();
+        let (dst, at) = bound_split(&clamp, (&src, 0), hash, SPLIT).unwrap();
         clamp.close();
         host.execute(&[&clamp]);
 

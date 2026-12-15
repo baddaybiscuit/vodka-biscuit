@@ -28,6 +28,37 @@ fn parse_env_bool(val: Option<&str>) -> bool {
     val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
+/// Only shorten the execution loop. The GPU clamp still owns all six scratch records.
+pub(crate) fn split_fit(groups: impl FnOnce() -> Option<u64>) -> u32 {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if *ON.get_or_init(|| parse_env_bool(std::env::var("VODKA_SPLIT_FIT").ok().as_deref())) {
+        fitted_parts(groups())
+    } else {
+        crate::indirect::SPLIT
+    }
+}
+
+fn fitted_parts(groups: Option<u64>) -> u32 {
+    use crate::indirect::{PART, SPLIT};
+    match groups {
+        Some(n) if n > 0 => n.div_ceil(u64::from(PART)).min(u64::from(SPLIT)) as u32,
+        _ => SPLIT,
+    }
+}
+
+#[test]
+fn split_fit_runtime_guards() {
+    assert!(!parse_env_bool(None));
+    assert!(!parse_env_bool(Some("0")));
+    assert!(parse_env_bool(Some("1")));
+    assert_eq!(fitted_parts(None), 6);
+    assert_eq!(fitted_parts(Some(0)), 6);
+    assert_eq!(fitted_parts(Some(65535)), 1);
+    assert_eq!(fitted_parts(Some(65536)), 2);
+    assert_eq!(fitted_parts(Some(115200)), 2);
+    assert_eq!(fitted_parts(Some(u64::MAX)), 6);
+}
+
 /// Default-off opt-in (`VODKA_SENDPREP_SPLIT_LOW=1`) for low-threshold early
 /// multi-list splitting: lowers the default `min_weight` to 16 (when
 /// `LARP_SEND_AS_PREPARED_MIN_WEIGHT` is unset) and targets ~25% of batch
