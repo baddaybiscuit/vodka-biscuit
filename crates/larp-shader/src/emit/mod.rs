@@ -1154,6 +1154,16 @@ fn choose_form(
             return local.map(|(shader, _)| shader);
         }
     }
+    // Wave-M2 (`VODKA_L_PAIR_HOT=1`, default off): for exchange-heavy Wave64
+    // compute shaders within the VGPR cap, try the exact `lane_pairs` form
+    // first (eliminates two barriers per cross-half exchange) and fall through
+    // to the normal form on any refusal.
+    if should_try_pair_hot(by_hash::hash(c), native.stage, native.wave64, native.vgprs, host_uses_wave32()) {
+        let paired = lane_pairs(c, native, p);
+        if matches!(&paired, Ok((_, wave)) if *wave != Some(64)) {
+            return paired.map(|(shader, _)| Form::resolved(shader));
+        }
+    }
     let original = emit_program(c, native, p, st, io, res);
     let original_needs = lower::take_needs();
     // A console wave64 compute program on a host of 32-lane waves that
@@ -1665,6 +1675,7 @@ thread_local! {
     static SMART_LOOP_BOUNDS_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static ALIGNED_RAW_LOADS_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static WAVE64_FAST_FORMS_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static PAIR_HOT_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether `VODKA_NATIVE_BOUNDS=1` is enabled (default off): on native Windows
@@ -1832,6 +1843,65 @@ pub(crate) fn with_wave64_fast_forms<R>(on: bool, f: impl FnOnce() -> R) -> R {
     }
     let _guard = Guard(prev);
     f()
+}
+
+/// Maximum native VGPR count eligible for `VODKA_L_PAIR_HOT=1`. Lane-pair
+/// lowering doubles per-thread VGPRs, so capping at 110 stays safely below the
+/// 255-VGPR hardware spill cliff.
+pub(crate) const PAIR_HOT_MAX_VGPRS: u16 = 110;
+
+/// Hot cross-half Wave64 compute shader hashes (Wave-L L4) that benefit from
+/// trying exact [`lane_pairs`] first when `VODKA_L_PAIR_HOT=1`.
+pub(crate) const PAIR_HOT_HASHES: &[u64] = &[
+    0xa53a7977fe762268, // 145 cross-half exchanges (graphics queue)
+    0x0a5ecfee6b79e13b, // 34 cross-half exchanges
+    0x17af15c4015cb4b6, // 140 cross-half exchanges (compute queue)
+    0x55679a0547649d0b, // 160 cross-half exchanges
+    0xcf7a9d328289d2a8, // 194 cross-half exchanges
+];
+
+#[inline]
+fn parse_pair_hot(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| v == "1")
+}
+
+/// Whether `VODKA_L_PAIR_HOT=1` is enabled (default off): try exact
+/// [`lane_pairs`] first for hot cross-half Wave64 compute shaders within
+/// [`PAIR_HOT_MAX_VGPRS`] on Wave32 hosts, eliminating two barriers per
+/// cross-half exchange. Included in [`crate::SWITCHES`].
+#[inline]
+pub fn pair_hot() -> bool {
+    #[cfg(test)]
+    if let Some(v) = PAIR_HOT_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_pair_hot(std::env::var_os("VODKA_L_PAIR_HOT").as_deref()))
+}
+
+#[cfg(test)]
+pub(crate) fn with_pair_hot<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = PAIR_HOT_OVERRIDE.with(|c| c.replace(Some(on)));
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            PAIR_HOT_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _guard = Guard(prev);
+    f()
+}
+
+/// Returns `true` when `VODKA_L_PAIR_HOT=1` should try [`lane_pairs`] ahead of
+/// the default Wave64-on-Wave32 exchange form.
+#[inline]
+fn should_try_pair_hot(hash: u64, stage: HwStage, wave64: bool, vgprs: u16, wave32_host: bool) -> bool {
+    pair_hot()
+        && stage == HwStage::Cs
+        && wave64
+        && wave32_host
+        && vgprs <= PAIR_HOT_MAX_VGPRS
+        && PAIR_HOT_HASHES.contains(&hash)
 }
 
 /// A console wave64 compute program for a host of 32-lane waves, exact and without a group
@@ -2478,5 +2548,47 @@ mod paired_retry_tests {
                 assert_eq!((packed & INLINE_SHIFT_SLOT_MASK).min(last), slot);
             }
         }
+    }
+
+    #[test]
+    fn pair_hot_env_parsing_and_cache_key_isolation() {
+        use std::ffi::OsStr;
+        assert!(crate::SWITCHES.contains(&"VODKA_L_PAIR_HOT"));
+        assert!(!pair_hot(), "VODKA_L_PAIR_HOT must default off");
+        assert!(!parse_pair_hot(None));
+        assert!(!parse_pair_hot(Some(OsStr::new(""))));
+        assert!(!parse_pair_hot(Some(OsStr::new("0"))));
+        assert!(!parse_pair_hot(Some(OsStr::new("true"))));
+        assert!(parse_pair_hot(Some(OsStr::new("1"))));
+        with_pair_hot(true, || assert!(pair_hot()));
+        assert!(!pair_hot(), "with_pair_hot must restore previous override");
+    }
+
+    #[test]
+    fn pair_hot_selection_and_vgpr_cap_gating() {
+        let hot = PAIR_HOT_HASHES[0]; // 0xa53a7977fe762268
+        let cold = 0x1111_2222_3333_4444u64;
+
+        // Default off: never triggers even for hot hash within VGPR cap.
+        with_pair_hot(false, || {
+            assert!(!should_try_pair_hot(hot, HwStage::Cs, true, 64, true));
+        });
+
+        with_pair_hot(true, || {
+            // Every listed hot hash within VGPR cap on Wave64 CS + Wave32 host triggers.
+            for &h in PAIR_HOT_HASHES {
+                assert!(should_try_pair_hot(h, HwStage::Cs, true, PAIR_HOT_MAX_VGPRS, true), "{h:016x}");
+                assert!(should_try_pair_hot(h, HwStage::Cs, true, 0, true), "{h:016x}");
+            }
+            // VGPR cap boundary: > 110 must be rejected to avoid register spills.
+            assert!(!should_try_pair_hot(hot, HwStage::Cs, true, PAIR_HOT_MAX_VGPRS + 1, true));
+            assert!(!should_try_pair_hot(hot, HwStage::Cs, true, 128, true));
+            // Unlisted hash must not trigger.
+            assert!(!should_try_pair_hot(cold, HwStage::Cs, true, 64, true));
+            // Non-CS stage, Wave32 console program, or Wave64 host must not trigger.
+            assert!(!should_try_pair_hot(hot, HwStage::Ps, true, 64, true));
+            assert!(!should_try_pair_hot(hot, HwStage::Cs, false, 64, true));
+            assert!(!should_try_pair_hot(hot, HwStage::Cs, true, 64, false));
+        });
     }
 }
