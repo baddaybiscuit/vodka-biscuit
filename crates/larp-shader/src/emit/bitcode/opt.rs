@@ -69,10 +69,12 @@ use amd_branches::AmdBranches;
 thread_local! {
     static TEST_VGPR_LICM_CAP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_LOAD_DISTANCE: std::cell::Cell<Option<Option<usize>>> = const { std::cell::Cell::new(None) };
+    static TEST_HANDLE_DISTANCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_RAW_CONTAINMENT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 const DEFAULT_LOAD_DISTANCE_MAX: usize = 32;
+const HANDLE_DISTANCE_MAX_INSTS: usize = 32;
 const RAW_CONTAINMENT_MAX_DIST: usize = 64;
 
 fn parse_env_bool(val: &str) -> bool {
@@ -120,6 +122,24 @@ pub(crate) fn load_distance_limit() -> Option<usize> {
         }
         let max_dist = parse_load_distance_max(std::env::var("VODKA_L_LOAD_DISTANCE_MAX").ok().as_deref());
         Some(max_dist)
+    })
+}
+
+/// `VODKA_L_HANDLE_DISTANCE=1`: in `hoist_heap_handles`, vetoes sibling
+/// hoisting of `createHandleFromHeap` / `annotateHandle` chains when the
+/// common dominator is outside a loop containing only one consumer, or when
+/// hoisting stretches a handle's live range across a long branch/block or
+/// unrelated texture/sample ops. Default off; included in `crate::SWITCHES`.
+pub(crate) fn handle_distance_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_HANDLE_DISTANCE.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VODKA_L_HANDLE_DISTANCE")
+            .ok()
+            .is_some_and(|v| parse_env_bool(&v))
     })
 }
 
@@ -8202,6 +8222,8 @@ impl Module {
             }
         }
 
+        let handle_distance = handle_distance_enabled();
+
         let mut any_changed = false;
         for _ in 0..8 {
             let tree = self.dominator_tree();
@@ -8225,6 +8247,41 @@ impl Module {
                     b = tree.idom[b];
                 }
                 a
+            };
+
+            let natural_loops: Vec<Vec<bool>> = if handle_distance {
+                let mut headers: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+                for &h in &tree.order {
+                    for &p in &tree.preds[h] {
+                        if Self::dominates(&tree.idom, h, p) {
+                            headers.entry(h).or_default().push(p);
+                        }
+                    }
+                }
+                let mut loops = Vec::with_capacity(headers.len());
+                for (h, tails) in headers {
+                    let mut in_loop = vec![false; n];
+                    in_loop[h] = true;
+                    let mut work = Vec::new();
+                    for t in tails {
+                        if !in_loop[t] {
+                            in_loop[t] = true;
+                            work.push(t);
+                        }
+                    }
+                    while let Some(b) = work.pop() {
+                        for &p in &tree.preds[b] {
+                            if p < n && !in_loop[p] {
+                                in_loop[p] = true;
+                                work.push(p);
+                            }
+                        }
+                    }
+                    loops.push(in_loop);
+                }
+                loops
+            } else {
+                Vec::new()
             };
 
             let mut def_block = vec![usize::MAX; self.insts.len()];
@@ -8285,6 +8342,56 @@ impl Module {
                 });
                 if !ready {
                     continue;
+                }
+                let rep_is_handle = matches!(
+                    &self.insts[rep as usize].op,
+                    Op::Call(f, _)
+                        if matches!(
+                            self.funcs[*f as usize].name.as_str(),
+                            "dx.op.createHandleFromHeap" | "dx.op.annotateHandle"
+                        )
+                );
+                if handle_distance && rep_is_handle {
+                    // Veto if LCA is outside a loop that contains only one consumer.
+                    let crosses_single_consumer_loop = natural_loops.iter().any(|in_loop| {
+                        !in_loop[lca] && occs.iter().filter(|&&(b, _)| in_loop[b]).count() == 1
+                    });
+                    if crosses_single_consumer_loop {
+                        continue;
+                    }
+                    // Veto if hoisting stretches the handle across unrelated
+                    // texture/sample ops or a long branch/block.
+                    let stretches_too_far = occs.iter().any(|&(occ_b, occ_id)| {
+                        let mut spanned_insts = 0usize;
+                        let mut spanned_tex_ops = 0usize;
+                        for &inst_id in &self.blocks[occ_b].body {
+                            if inst_id == occ_id {
+                                break;
+                            }
+                            spanned_insts += 1;
+                            if self.is_texture_or_sample_op(inst_id) {
+                                spanned_tex_ops += 1;
+                            }
+                        }
+                        let mut cur = tree.idom[occ_b];
+                        while cur != lca && cur < n {
+                            for &inst_id in &self.blocks[cur].body {
+                                spanned_insts += 1;
+                                if self.is_texture_or_sample_op(inst_id) {
+                                    spanned_tex_ops += 1;
+                                }
+                            }
+                            let next = tree.idom[cur];
+                            if next == cur {
+                                break;
+                            }
+                            cur = next;
+                        }
+                        spanned_tex_ops > 0 || spanned_insts > HANDLE_DISTANCE_MAX_INSTS
+                    });
+                    if stretches_too_far {
+                        continue;
+                    }
                 }
                 move_out[rep as usize] = true;
                 hoist_to[lca].push(rep);
@@ -14311,5 +14418,206 @@ mod pr3145_tests {
 
             assert!(!s.m.reuse_contained_raw_loads(), "UAV handle must prevent containment");
         }
+    }
+
+    #[test]
+    fn wave_l2_handle_distance_env_and_cache_key_switch() {
+        assert!(parse_env_bool("1"));
+        assert!(parse_env_bool("true"));
+        assert!(!parse_env_bool("0"));
+        assert!(!parse_env_bool(""));
+        assert!(crate::SWITCHES.contains(&"VODKA_L_HANDLE_DISTANCE"));
+    }
+
+    #[test]
+    fn handle_distance_vetoes_loop_outside_and_long_tex_branch_sibling_hoist() {
+        let count_heap_handles_in_block = |m: &Module, b: usize| -> usize {
+            m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&id| {
+                    matches!(
+                        &m.insts[id as usize].op,
+                        Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+                    )
+                })
+                .count()
+        };
+
+        // Case 1: Diamond branch where one sibling has an unrelated texture sample before
+        // createHandleFromHeap. Cheap index arithmetic (add) should still hoist, while
+        // createHandleFromHeap is vetoed under VODKA_L_HANDLE_DISTANCE=1.
+        let build_tex_diamond = || {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let entry = s.entry;
+            let b_then = s.m.new_block();
+            let b_else = s.m.new_block();
+            let b_join = s.m.new_block();
+
+            let cond_ptr = s.m.global("cond", s.t.i32, 3);
+            let base_ptr = s.m.global("base", s.t.i32, 3);
+            let out_ptr = s.m.global("out", s.t.f32, 3);
+            let cond_i = s.m.load(entry, cond_ptr);
+            let base = s.m.load(entry, base_ptr);
+            let k0 = s.m.i32(0);
+            let k1 = s.m.i32(1);
+            let k4 = s.m.i32(4);
+            let k0_i1 = s.m.k(s.t.i1, 1, 0);
+            let undef = s.m.undef(s.t.i32);
+            let m1 = s.m.i8(1);
+            let root_h = s.root_srv_handle(3);
+            let cond = s.m.cmp(entry, pred::NE, cond_i, k0);
+            s.m.terminate(entry, Term::CondBr(cond, b_then, b_else));
+
+            // Then branch: unrelated sample before handle creation.
+            let _sample = s.op(b_then, "sample.f32", Attr::ReadOnly, s.t.res_ret, 60, &[root_h]);
+            let idx_t = s.m.bin(b_then, Bin::Add, base, k1);
+            let h_t = s.op(
+                b_then,
+                "createHandleFromHeap",
+                Attr::ReadNone,
+                s.t.handle,
+                218,
+                &[idx_t, k0_i1, k0_i1],
+            );
+            let l_t = s.op(
+                b_then,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h_t, k0, undef, m1, k4],
+            );
+            let v_t = s.m.extract(b_then, l_t, 0);
+            s.m.terminate(b_then, Term::Br(b_join));
+
+            // Else branch: short, no sample.
+            let idx_e = s.m.bin(b_else, Bin::Add, base, k1);
+            let h_e = s.op(
+                b_else,
+                "createHandleFromHeap",
+                Attr::ReadNone,
+                s.t.handle,
+                218,
+                &[idx_e, k0_i1, k0_i1],
+            );
+            let l_e = s.op(
+                b_else,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h_e, k0, undef, m1, k4],
+            );
+            let v_e = s.m.extract(b_else, l_e, 0);
+            s.m.terminate(b_else, Term::Br(b_join));
+
+            let phi = s.m.phi(b_join, s.t.f32);
+            s.m.set_phi(phi, vec![(v_t, b_then), (v_e, b_else)]);
+            s.m.store(b_join, out_ptr, phi);
+            s.m.terminate(b_join, Term::Ret);
+            (s, entry, b_then, b_else)
+        };
+
+        // Default off: hoists createHandleFromHeap to entry.
+        TEST_HANDLE_DISTANCE.set(Some(false));
+        let (mut s_off, entry, b_then, b_else) = build_tex_diamond();
+        assert!(s_off.m.hoist_heap_handles());
+        assert_eq!(count_heap_handles_in_block(&s_off.m, entry), 1);
+        assert_eq!(count_heap_handles_in_block(&s_off.m, b_then), 0);
+        assert_eq!(count_heap_handles_in_block(&s_off.m, b_else), 0);
+
+        // Enabled: vetoes createHandleFromHeap hoist across unrelated sample,
+        // while still hoisting the cheap index add to entry.
+        TEST_HANDLE_DISTANCE.set(Some(true));
+        let (mut s_on, entry, b_then, b_else) = build_tex_diamond();
+        assert!(s_on.m.hoist_heap_handles());
+        assert_eq!(
+            count_heap_handles_in_block(&s_on.m, entry),
+            0,
+            "handle must not hoist across unrelated texture sample"
+        );
+        assert_eq!(count_heap_handles_in_block(&s_on.m, b_then), 1);
+        assert_eq!(count_heap_handles_in_block(&s_on.m, b_else), 1);
+
+        // Case 2: LCA is outside a loop containing only one consumer (other sibling is outside).
+        let build_loop_sibling = || {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let entry = s.entry;
+            let loop_hdr = s.m.new_block();
+            let b_else = s.m.new_block();
+            let b_join = s.m.new_block();
+
+            let cond_ptr = s.m.global("cond", s.t.i32, 3);
+            let base_ptr = s.m.global("base", s.t.i32, 3);
+            let out_ptr = s.m.global("out", s.t.f32, 3);
+            let cond_i = s.m.load(entry, cond_ptr);
+            let base = s.m.load(entry, base_ptr);
+            let k0 = s.m.i32(0);
+            let k4 = s.m.i32(4);
+            let k0_i1 = s.m.k(s.t.i1, 1, 0);
+            let undef = s.m.undef(s.t.i32);
+            let m1 = s.m.i8(1);
+            let cond = s.m.cmp(entry, pred::NE, cond_i, k0);
+            s.m.terminate(entry, Term::CondBr(cond, loop_hdr, b_else));
+
+            // Single-block loop with one handle consumer.
+            let h_loop = s.op(
+                loop_hdr,
+                "createHandleFromHeap",
+                Attr::ReadNone,
+                s.t.handle,
+                218,
+                &[base, k0_i1, k0_i1],
+            );
+            let l_loop = s.op(
+                loop_hdr,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h_loop, k0, undef, m1, k4],
+            );
+            let v_loop = s.m.extract(loop_hdr, l_loop, 0);
+            s.m.terminate(loop_hdr, Term::CondBr(cond, loop_hdr, b_join));
+
+            // Sibling outside the loop.
+            let h_else = s.op(
+                b_else,
+                "createHandleFromHeap",
+                Attr::ReadNone,
+                s.t.handle,
+                218,
+                &[base, k0_i1, k0_i1],
+            );
+            let l_else = s.op(
+                b_else,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h_else, k0, undef, m1, k4],
+            );
+            let v_else = s.m.extract(b_else, l_else, 0);
+            s.m.terminate(b_else, Term::Br(b_join));
+
+            let phi = s.m.phi(b_join, s.t.f32);
+            s.m.set_phi(phi, vec![(v_loop, loop_hdr), (v_else, b_else)]);
+            s.m.store(b_join, out_ptr, phi);
+            s.m.terminate(b_join, Term::Ret);
+            (s, entry, loop_hdr, b_else)
+        };
+
+        TEST_HANDLE_DISTANCE.set(Some(true));
+        let (mut s_loop, entry, loop_hdr, b_else) = build_loop_sibling();
+        assert!(
+            !s_loop.m.hoist_heap_handles(),
+            "handle must not hoist when LCA is outside a loop with only one consumer"
+        );
+        assert_eq!(count_heap_handles_in_block(&s_loop.m, entry), 0);
+        assert_eq!(count_heap_handles_in_block(&s_loop.m, loop_hdr), 1);
+        assert_eq!(count_heap_handles_in_block(&s_loop.m, b_else), 1);
+
+        TEST_HANDLE_DISTANCE.set(None);
     }
 }
