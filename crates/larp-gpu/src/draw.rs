@@ -6751,6 +6751,13 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        let asked = [x, y, z];
+        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        if !dispatch_fits([x, y, z], p.group_base.is_some()) {
+            once!(pipeline = %p.name, x, y, z, "dispatch: dropped, group count exceeds the host limit");
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if !self.bind(list, p, true) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(PrepPath::Direct, PrepFailure::Bind);
@@ -6758,8 +6765,6 @@ impl State {
             return;
         }
         self.observe_rr_dispatch(p);
-        let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -11158,6 +11163,33 @@ impl State {
         }
         true
     }
+}
+
+// Only shaders with a group-base root constant can continue a dispatch,
+// and that constant offsets X alone. Check group counts after thread conversion.
+fn dispatch_fits([x, y, z]: [u32; 3], split_x: bool) -> bool {
+    use crate::indirect::PART;
+    (split_x || x <= PART) && y <= PART && z <= PART
+}
+
+#[test]
+fn dispatch_fits_host_dimensions() {
+    use crate::indirect::PART;
+    assert!(dispatch_fits([PART; 3], false));
+    assert!(!dispatch_fits([PART + 1, 1, 1], false));
+    assert!(dispatch_fits([PART + 1, 1, 1], true));
+    for split in [false, true] {
+        assert!(!dispatch_fits([1, PART + 1, 1], split));
+        assert!(!dispatch_fits([1, 1, PART + 1], split));
+    }
+}
+
+#[test]
+fn flattened_4k_dispatch_requires_group_base() {
+    let groups = (3840_u32 * 2160).div_ceil(64);
+    assert!(!dispatch_fits([groups, 1, 1], false));
+    assert!(dispatch_fits([groups, 1, 1], true));
+    assert!(dispatch_fits([3840 / 8, 2160 / 8, 1], false));
 }
 
 /// The thread groups that hold `threads` threads in each dimension of a
