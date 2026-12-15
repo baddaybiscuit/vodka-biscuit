@@ -129,9 +129,38 @@ fn mode() -> Mode {
     })
 }
 
-/// Whether `LARP_SUBMIT_AHEAD` is enabled in any mode (`On` or `Auto`).
+/// Parses `VODKA_SUBMIT_PIPE` (`1`/`on`/`true`, case-insensitive, trimmed; anything else is off).
+fn parse_pipe(v: Option<&str>) -> bool {
+    v.is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+    })
+}
+
+/// `VODKA_SUBMIT_PIPE=1` (default off): every title submission is detached on the title
+/// thread (a safe prefix at a time, in call order, while the later lists keep translating)
+/// and prepared/sent on `larp-submit-ahead`. Unlike `LARP_SUBMIT_AHEAD` it keeps thin
+/// streaming; the title thread still waits for translation of each piece, so lists are
+/// never detached before they are translated. Needs late submission; has no effect when
+/// `LARP_SUBMIT_AHEAD` is on (that mode already offloads whole calls).
+pub(crate) fn pipe_on() -> bool {
+    static PIPE: OnceLock<bool> = OnceLock::new();
+    *PIPE.get_or_init(|| {
+        if !parse_pipe(std::env::var("VODKA_SUBMIT_PIPE").ok().as_deref()) {
+            return false;
+        }
+        if !crate::host::late() {
+            tracing::warn!("submit pipe (VODKA_SUBMIT_PIPE): requires late submission, and LARP_GPU_TIMING is set; off");
+            return false;
+        }
+        tracing::info!("submit pipe (VODKA_SUBMIT_PIPE=1): streamed pieces are sent in order on larp-submit-ahead");
+        true
+    })
+}
+
+/// Whether the worker is in use at all: `LARP_SUBMIT_AHEAD` in any mode or `VODKA_SUBMIT_PIPE`.
 fn allowed() -> bool {
-    mode() != Mode::Off
+    mode() != Mode::Off || pipe_on()
 }
 
 /// Whether `LARP_SUBMIT_AHEAD=auto` is configured.
@@ -522,6 +551,36 @@ mod tests {
     use std::sync::atomic::Ordering::Relaxed;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
+
+    #[test]
+    fn pipe_parsing_accepts_only_explicit_on() {
+        use super::parse_pipe;
+        assert!(parse_pipe(Some("1")));
+        assert!(parse_pipe(Some(" 1 ")));
+        assert!(parse_pipe(Some("on")));
+        assert!(parse_pipe(Some("TRUE")));
+        assert!(!parse_pipe(None));
+        assert!(!parse_pipe(Some("")));
+        assert!(!parse_pipe(Some("0")));
+        assert!(!parse_pipe(Some("auto")));
+        assert!(!parse_pipe(Some("2")));
+    }
+
+    #[test]
+    fn pipe_pieces_run_in_fifo_order() {
+        // Pieces queued back to back (as the pipe does for one call) run in push order,
+        // and a drain returns only after the last of them ran.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        for i in 0..8usize {
+            let seen = Arc::clone(&seen);
+            push(Work::Call(Box::new(move || {
+                std::thread::sleep(Duration::from_millis(2));
+                seen.lock().unwrap().push(i);
+            })));
+        }
+        wait_all(Drain::Other);
+        assert_eq!(*seen.lock().unwrap(), (0..8).collect::<Vec<_>>());
+    }
 
     #[test]
     fn mode_parsing_accepts_expected_values() {
