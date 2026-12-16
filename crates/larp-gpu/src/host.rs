@@ -14557,12 +14557,13 @@ impl HostList {
     /// far: a call into the kernel for some 480 bytes, 14,042 times a frame
     /// in one run (6.8 MB; "moves 19 ms" with the refreshes' own reads).
     pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize, from: StepFrom) {
-        self.invalidate_readable();
         let mut deferred = self.deferred();
         deferred
             .copies
             .push(Step::Copy(dst as usize, src as usize, len, from));
         deferred.refreshed.clear();
+        // Keep the generation change ordered with the deferred refresh clear.
+        self.invalidate_readable();
         self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
     }
 

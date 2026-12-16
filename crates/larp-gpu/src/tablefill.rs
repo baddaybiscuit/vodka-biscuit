@@ -136,9 +136,12 @@ pub(crate) fn batch_compare() -> bool {
 }
 
 pub(crate) fn descriptor_fastpath() -> bool {
+    !cfg!(feature = "diagnostics") && descriptor_fastpath_requested()
+}
+
+fn descriptor_fastpath_requested() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    !cfg!(feature = "diagnostics")
-        && *ENABLED.get_or_init(|| descriptor_switch_requested(std::env::var("VODKA_DESC_FASTPATH").ok().as_deref()))
+    *ENABLED.get_or_init(|| descriptor_switch_requested(std::env::var("VODKA_DESC_FASTPATH").ok().as_deref()))
 }
 
 thread_local! {
@@ -164,8 +167,7 @@ thread_local! {
 /// and the first said.
 pub fn filled(table: u64, layout: u64) {
     add(N::Fills, 1);
-    #[cfg(feature = "diagnostics")]
-    if layout != 0 {
+    if !descriptor_fastpath_requested() && layout != 0 {
         // SAFETY: the layout the title's fill has just read, title data.
         let [a, b] = unsafe { [((layout + 10) as *const u8).read(), ((layout + 12) as *const u8).read()] };
         if a | b != 0 {

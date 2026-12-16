@@ -146,11 +146,13 @@ enum Verdict {
     InFlight,
 }
 
-/// The two marks of every stripe of the heap.
+/// The copy and graphics dependencies of every stripe of the heap.
 struct Marks {
     span_shift: u32,
     copy: Box<[AtomicU64]>,
     direct: Box<[AtomicU64]>,
+    // The graphics submission retained when a V3 copy mark becomes a copy fence.
+    copy_graphics: Box<[AtomicU64]>,
 }
 
 impl Marks {
@@ -168,6 +170,11 @@ impl Marks {
             span_shift: span.trailing_zeros(),
             copy: (0..stripes).map(|_| AtomicU64::new(PENDING)).collect(),
             direct: (0..stripes).map(|_| AtomicU64::new(0)).collect(),
+            copy_graphics: if span == V3_SPAN {
+                (0..stripes).map(|_| AtomicU64::new(0)).collect()
+            } else {
+                Box::new([])
+            },
         }
     }
 
@@ -201,7 +208,9 @@ impl Marks {
             if !landed {
                 return Verdict::CopyPending;
             }
-            if !may_write(0, d, finished, cut) {
+            if (c & COPY_FENCE != 0 && self.copy_graphics[s].load(Relaxed) > finished)
+                || !may_write(0, d, finished, cut)
+            {
                 verdict = Verdict::InFlight;
             }
         }
@@ -234,6 +243,9 @@ impl Marks {
         for (at, len) in ranges.filter(|&(_, len)| len > 0) {
             for s in self.stripes_of(at as usize, (at + len) as usize) {
                 if let Some(c) = self.copy.get(s) {
+                    if let Some(graphics) = self.copy_graphics.get(s) {
+                        graphics.store(number, Relaxed);
+                    }
                     c.store(number, Relaxed);
                 }
             }
@@ -440,7 +452,7 @@ pub(super) fn queued(from: usize, to: usize) {
 }
 
 /// Submission `number`'s take of the queued copies (heap-relative offsets).
-/// Under the feed's lock.
+/// The graphics submission can still read these sectors after the copy lands.
 /// Convert only marks still owned by this drain. A producer may already
 /// have queued a newer write while the copy list was being recorded.
 pub(super) fn sent_copy_fence(ranges: impl Iterator<Item = (u64, u64)>, number: u64, fence: u64) {
@@ -621,7 +633,8 @@ mod tests {
         marks.sent([(0, 256)].into_iter(), 11);
         marks.use_copy_fence([(0, 256)].into_iter(), 11, 5);
         assert_eq!(marks.check_with_copies(0, 256, 10, 11, |_| 4), Verdict::CopyPending);
-        assert_eq!(marks.check_with_copies(0, 256, 10, 11, |_| 5), Verdict::InPlace);
+        assert_eq!(marks.check_with_copies(0, 256, 10, 11, |_| 5), Verdict::InFlight);
+        assert_eq!(marks.check_with_copies(0, 256, 11, 11, |_| 5), Verdict::InPlace);
         assert_eq!(marks.check_with_copies(256, 512, 10, 11, |_| 5), Verdict::InFlight);
         assert_eq!(marks.check_with_copies(512, 768, 10, 11, |_| 5), Verdict::InPlace);
 
