@@ -3252,13 +3252,14 @@ impl PlanePass {
 /// nothing of the title's after it, or has the title's state set again
 /// (`HostList::pass_state_left`).
 fn record_plane_pass(
+    clean: Option<(&LazyTwinCache, TwinSync)>,
     range: [u32; 6],
     list: &ID3D12GraphicsCommandList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
-) {
+) -> bool {
     let (Some(host), Some(pass)) = (host(), plane_pass()) else {
-        return;
+        return false;
     };
     // SAFETY: live resources.
     let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
@@ -3272,12 +3273,12 @@ fn record_plane_pass(
         typed => typed,
     });
     let Some((root, pipeline)) = pass.pipeline(steps, format) else {
-        return;
+        return false;
     };
     let slice_count = u32::from(of.DepthOrArraySize);
     let mip_count = u32::from(of.MipLevels);
     if slice_count == 0 || mip_count == 0 {
-        return;
+        return false;
     }
     // Hoist invariant heap/root/pipeline/topology setup outside the slice*mip loop.
     // SAFETY: an open list and live pass objects (alive for the process).
@@ -3292,6 +3293,9 @@ fn record_plane_pass(
     let mut last_dims: (u32, u32) = (0, 0);
     for slice in range[2]..range[2] + range[3] {
         for mip in range[0]..range[0] + range[1] {
+            if clean.is_some_and(|(cache, pair)| cache.clean_plane_tile(pair, mip, slice)) {
+                continue;
+            }
             let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
@@ -3357,6 +3361,7 @@ fn record_plane_pass(
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
         }
     }
+    true
 }
 
 /// Records into `list` the copy of the subresources `sub` (a barrier's
@@ -13701,13 +13706,27 @@ impl HostList {
         pending.clear();
     }
 
+    // Fixed texture UAV bindings already invalidated their own depth resources
+    // in uses(). Unresolved shader writes must also evict cross-list proofs.
+    pub(crate) fn note_shader_commands(&self, resolved: impl FnOnce() -> bool, preserves: impl FnOnce() -> bool) {
+        if !twin_uav_precise() {
+            return self.note_gpu_commands(preserves);
+        }
+        let known = resolved();
+        if !known {
+            with_cross_list_twins(|cache| cache.invalidate_uav());
+        }
+        self.note_gpu_commands(|| known);
+    }
+
     /// Commands that cannot modify either twin can retain a synchronized depth region.
     #[inline(always)]
     pub(crate) fn note_gpu_commands(&self, preserves_twin: impl FnOnce() -> bool) {
         self.copy_after_ready.store(false, Ordering::Relaxed);
         self.flush_pending_barriers();
         let work = self.gpu_work.load(Ordering::Relaxed);
-        let check_v1 = !lazy_depth_twins_v2_on() && lazy_depth_twins_on() && self.has_dirty(DIRTY_SYNCED_TWIN);
+        let check_v1 = (twin_plane_tiles() || twin_uav_precise() || (!lazy_depth_twins_v2_on() && lazy_depth_twins_on()))
+            && self.has_dirty(DIRTY_SYNCED_TWIN);
         if work != GPU_TWIN_SYNCED && !check_v1 {
             let next = work_after_command(work, || false);
             if next != work {
@@ -13773,6 +13792,13 @@ impl HostList {
     }
 
     fn note_twin_write(&self, dest: usize) {
+        // Internal copies cannot write another pair's UAV. The plane pass
+        // itself restores depth from the very plane whose proof we retain.
+        if twin_plane_tiles() || twin_uav_precise() {
+            self.note_gpu_commands(|| true);
+            self.invalidate_twin_for(dest);
+            return;
+        }
         self.note_gpu_commands(|| {
             self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()).retain_after_write(dest, twin_versioning())
         });
@@ -13845,16 +13871,25 @@ impl HostList {
 
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
+        self.uses_with_image_stores(resource, copy, wanted, true)
+    }
+
+    #[cfg_attr(feature = "diagnostics", track_caller)]
+    pub(crate) fn uses_with_image_stores(
+        &self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>,
+        wanted: u32, image_stores: bool,
+    ) -> bool {
         let write = wanted & WRITE_STATES != 0;
-        if write && twin_versioning() {
+        let twin_write = write && (image_stores || !twin_uav_precise());
+        if twin_write && (twin_versioning() || twin_uav_precise()) {
             // Preserve synchronized depth/twin pairs of unrelated resources;
             // only invalidate pairs that reference the written texture itself.
             self.note_gpu_commands(|| true);
             self.invalidate_twin_for(copy.texture.as_raw() as usize);
         } else {
-            self.note_gpu_commands(|| !write);
+            self.note_gpu_commands(|| !twin_write);
         }
-        if write && lazy_depth_twins_any_on() {
+        if twin_write && lazy_depth_twins_any_on() {
             let depth_raw = copy.texture.as_raw() as usize;
             if self.has_dirty(DIRTY_SYNCED_TWIN) {
                 self.lazy_twins
@@ -14126,7 +14161,7 @@ impl HostList {
         const COPY_SOURCE: u32 = 0x800;
         if twin.through.is_some() {
             static PARTIAL: OnceLock<bool> = OnceLock::new();
-            if sub != crate::barriers::WHOLE && !*PARTIAL.get_or_init(|| opt_flag("LARP_PLANE_RANGES")) {
+            if sub != crate::barriers::WHOLE && !twin_plane_tiles() && !*PARTIAL.get_or_init(|| opt_flag("LARP_PLANE_RANGES")) {
                 return false;
             }
             let Some(range) = plane_range(sub, depth.shape()) else { return false };
@@ -14149,7 +14184,7 @@ impl HostList {
             twin.plane.is_some(),
         );
         let lazy_v2 = lazy_depth_twins_v2_on();
-        let lazy = lazy_v2 || lazy_depth_twins_on();
+        let lazy = lazy_v2 || lazy_depth_twins_on() || twin_uav_precise();
         let mut known = sync;
         let mut requested = sub;
         if let Some(next) = sync {
@@ -14266,7 +14301,24 @@ impl HostList {
             }
             crate::barriers::record_textures(&self.list, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
-            record_plane_pass(range, &self.list, &depth.texture, &plane.texture);
+            // A tile is one mip of one array slice. UAV stores have no known
+            // pixel bounds, so never infer a smaller scissor from a viewport.
+            let pair = TwinSync {
+                depth: depth.texture.as_raw() as usize,
+                colour: plane.texture.as_raw() as usize,
+                mips: [range[0], range[0] + range[1]],
+                slices: [range[2], range[2] + range[3]],
+            };
+            let mut cache = twin_plane_tiles().then(|| self.lazy_twins.lock().unwrap_or_else(|e| e.into_inner()));
+            let clean = cache.as_deref().map(|c| (c, pair));
+            if record_plane_pass(clean, range, &self.list, &depth.texture, &plane.texture)
+                && let Some(cache) = cache.as_mut()
+            {
+                self.mark_dirty(DIRTY_SYNCED_TWIN);
+                // The plane's twin remains UAV-accessible even outside twin_in.
+                cache.record_plane(pair);
+            }
+            drop(cache);
             self.own_use(plane, UNORDERED_ACCESS);
             crate::barriers::record_textures(&self.list, &[back]);
         });
@@ -19444,7 +19496,17 @@ fn lazy_depth_twins_v2_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VODKA_LAZY_DEPTH_TWINS_V2").is_some_and(|v| v == "1"))
 }
 
-fn parse_twin_ranges_env(val: Option<&std::ffi::OsStr>) -> bool {
+fn twin_plane_tiles() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_switch(std::env::var_os("VODKA_TWIN_PLANE_TILES").as_deref()))
+}
+
+fn twin_uav_precise() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_switch(std::env::var_os("VODKA_TWIN_UAV_PRECISE").as_deref()))
+}
+
+pub(crate) fn parse_switch(val: Option<&std::ffi::OsStr>) -> bool {
     val.is_some_and(|v| v == "1")
 }
 
@@ -19455,12 +19517,12 @@ fn parse_twin_ranges_env(val: Option<&std::ffi::OsStr>) -> bool {
 /// invalidate unaffected synchronized subresources.
 fn twin_ranges_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_twin_ranges_env(std::env::var_os("VODKA_L_TWIN_RANGES").as_deref()))
+    *ON.get_or_init(|| parse_switch(std::env::var_os("VODKA_L_TWIN_RANGES").as_deref()))
 }
 
 #[inline(always)]
 fn lazy_depth_twins_any_on() -> bool {
-    lazy_depth_twins_v2_on() || lazy_depth_twins_on()
+    lazy_depth_twins_v2_on() || lazy_depth_twins_on() || twin_uav_precise() || twin_plane_tiles()
 }
 
 fn with_cross_list_twins<R>(f: impl FnOnce(&mut LazyTwinCache) -> R) -> Option<R> {
@@ -19499,6 +19561,7 @@ struct LazyTwinEntry {
     sync: TwinSync,
     /// True while the twin is in `UNORDERED_ACCESS` and may be written by shaders.
     in_uav: bool,
+    plane_pass: bool,
 }
 
 #[derive(Default)]
@@ -19507,6 +19570,16 @@ struct LazyTwinCache {
 }
 
 impl LazyTwinCache {
+    fn record_plane(&mut self, pair: TwinSync) {
+        self.entries.retain(|e| !pair.covers(e.sync));
+        self.entries.push(LazyTwinEntry { sync: pair, in_uav: true, plane_pass: true });
+    }
+
+    fn clean_plane_tile(&self, pair: TwinSync, mip: u32, slice: u32) -> bool {
+        let tile = TwinSync { mips: [mip, mip + 1], slices: [slice, slice + 1], ..pair };
+        self.entries.iter().any(|e| e.plane_pass && e.sync.covers(tile))
+    }
+
     /// Returns `true` if `sync` is already up to date and the copy can be skipped.
     /// When skipping a `twin_in` (`into_twin == true`), marks the matching entry
     /// `in_uav = true` so subsequent GPU work will invalidate it.
@@ -19524,7 +19597,7 @@ impl LazyTwinCache {
 
     fn record(&mut self, sync: TwinSync, into_twin: bool) {
         self.entries.retain(|e| !(e.sync.depth == sync.depth && e.sync.colour == sync.colour && sync.covers(e.sync)));
-        self.entries.push(LazyTwinEntry { sync, in_uav: into_twin });
+        self.entries.push(LazyTwinEntry { sync, in_uav: into_twin, plane_pass: false });
     }
 
     /// Invalidates twins currently in `UNORDERED_ACCESS` after a GPU command
@@ -19573,6 +19646,7 @@ impl LazyTwinCache {
                         slices,
                     },
                     in_uav: entry.in_uav,
+                    plane_pass: entry.plane_pass,
                 };
                 if m0 < om0 {
                     next.push(make([m0, om0], [s0, s1]));
@@ -19619,7 +19693,7 @@ impl LazyTwinCache {
     /// Commits surviving synced entries from a submitted `HostList`'s cache
     /// into the cross-list cache (`VODKA_LAZY_DEPTH_TWINS_V2=1`).
     fn commit_from(&mut self, list_cache: &LazyTwinCache) {
-        for entry in &list_cache.entries {
+        for entry in list_cache.entries.iter().filter(|e| !e.plane_pass) {
             self.record(entry.sync, entry.in_uav);
         }
     }
@@ -20012,11 +20086,11 @@ mod group_plan_tests {
         if std::env::var_os("VODKA_L_TWIN_RANGES").is_none() {
             assert!(!twin_ranges_on());
         }
-        assert!(!parse_twin_ranges_env(None));
-        assert!(!parse_twin_ranges_env(Some(OsStr::new(""))));
-        assert!(!parse_twin_ranges_env(Some(OsStr::new("0"))));
-        assert!(!parse_twin_ranges_env(Some(OsStr::new("true"))));
-        assert!(parse_twin_ranges_env(Some(OsStr::new("1"))));
+        assert!(!parse_switch(None));
+        assert!(!parse_switch(Some(OsStr::new(""))));
+        assert!(!parse_switch(Some(OsStr::new("0"))));
+        assert!(!parse_switch(Some(OsStr::new("true"))));
+        assert!(parse_switch(Some(OsStr::new("1"))));
     }
 
     #[test]
@@ -21421,6 +21495,34 @@ mod removal_report_tests {
         tracker.invalidate_resource(10);
         assert!(!tracker.covers(a_more));
         assert!(tracker.covers(b_whole));
+    }
+
+    #[test]
+    fn mega_twin_switches_and_scoped_writes() {
+        use std::ffi::OsStr;
+        assert!(!parse_switch(None));
+        for value in ["0", "", "true", "2"] {
+            assert!(!parse_switch(Some(OsStr::new(value))));
+        }
+        assert!(parse_switch(Some(OsStr::new("1"))));
+        let a = TwinSync { depth: 1, colour: 2, mips: [0, 2], slices: [1, 3] };
+        let b = TwinSync { depth: 3, colour: 4, ..a };
+        let mut cache = LazyTwinCache::default();
+        cache.record_plane(a);
+        cache.record_plane(b);
+        let mut cross = LazyTwinCache::default();
+        cross.commit_from(&cache);
+        assert!(cross.entries.is_empty());
+        assert!(cache.clean_plane_tile(a, 1, 2));
+        assert!(!cache.clean_plane_tile(a, 2, 2));
+        assert!(!cache.clean_plane_tile(a, 1, 0));
+        cache.on_use(a.depth, 0x80);
+        assert!(cache.clean_plane_tile(a, 0, 1));
+        cache.on_use(a.depth, 0x8);
+        assert!(!cache.clean_plane_tile(a, 0, 1));
+        assert!(cache.clean_plane_tile(b, 0, 1));
+        cache.invalidate_uav();
+        assert!(!cache.clean_plane_tile(b, 0, 1));
     }
 
     #[test]
