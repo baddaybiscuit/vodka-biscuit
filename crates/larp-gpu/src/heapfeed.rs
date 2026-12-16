@@ -86,7 +86,16 @@ fn track_heap_cuts(requested: bool, heap: &OnceLock<Arc<Shadow>>) -> bool {
     requested && heap.get().is_none_or(|shadow| shadow.fed_mapping().is_some())
 }
 
-/// Whether `VODKA_HEAP_DIRECT_V2=1` is active (default off).
+/// Whether 256-byte sectors and copy-fence marks are enabled.
+pub(crate) fn direct_v3_enabled() -> bool {
+    direct::v3_enabled()
+}
+
+pub(crate) fn sent_copy_fence(copies: &[CopyUp<&ID3D12Resource>], number: u64, fence: u64) {
+    direct::sent_copy_fence(copies.iter().map(|copy| (copy.at, copy.len)), number, fence);
+}
+
+/// Whether the V2 write-ticket and late-cut behavior is enabled.
 pub(crate) fn direct_v2_enabled() -> bool {
     direct::v2_enabled()
 }

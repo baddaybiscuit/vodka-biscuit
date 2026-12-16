@@ -48,7 +48,7 @@
 //! the free have finished (`super::State::release`).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, RwLock};
 
 use super::{Buffer, BufferKind, LARGE, Piece, PieceKind, SHADOWS, State, UNIT, slot_address, slot_of, state, take_units};
@@ -112,16 +112,25 @@ fn requested_uav_staging_stays_disabled() {
     assert!(!uav_default_eligible(candidate, 0x80, uav_staging_enabled(true)));
 }
 
+pub(crate) fn full_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| full_requested(std::env::var("VODKA_DIRECT_ALLOC_FULL").ok().as_deref()))
+}
+
+fn full_requested(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
 fn config() -> Option<&'static Config> {
     static CONFIG: OnceLock<Option<Config>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
-            let rebar_on = std::env::var("VODKA_DIRECT_ALLOC").as_deref() == Ok("1");
+            let rebar_on = full_enabled() || std::env::var("VODKA_DIRECT_ALLOC").as_deref() == Ok("1");
             let uav = uav_staging_enabled(std::env::var("VODKA_DIRECT_ALLOC_UAV").as_deref() == Ok("1"));
             if !rebar_on && !uav {
                 return None;
             }
-            let wide = std::env::var("VODKA_DIRECT_ALLOC_WIDE").as_deref() == Ok("1");
+            let wide = full_enabled() || std::env::var("VODKA_DIRECT_ALLOC_WIDE").as_deref() == Ok("1");
             let classes = if rebar_on {
                 let allowed = if wide { UPLOADED | REC64 } else { UPLOADED };
                 std::env::var("VODKA_DIRECT_ALLOC_CLASSES")
@@ -135,7 +144,7 @@ fn config() -> Option<&'static Config> {
             let most = std::env::var("VODKA_DIRECT_ALLOC_MAX_MB")
                 .ok()
                 .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or(1024)
+                .unwrap_or(if full_enabled() { 512 } else { 1024 })
                 .saturating_mul(1 << 20);
             let uav_most = parse_uav_max_mb(std::env::var("VODKA_DIRECT_ALLOC_UAV_MAX_MB").ok().as_deref());
             let slots = parse_slots(std::env::var("VODKA_DIRECT_ALLOC_SLOTS").ok().as_deref());
@@ -191,11 +200,27 @@ fn active() -> Option<&'static Config> {
 }
 
 /// The mappings of live direct-alloc buffers: (start, bytes).
+static MAP_BOUNDS: [AtomicUsize; 2] = [AtomicUsize::new(usize::MAX), AtomicUsize::new(0)];
+
+fn in_map_bounds(at: usize, start: usize, end: usize) -> bool {
+    start <= at && at < end
+}
+
+fn publish_map_bounds(maps: &[(usize, usize)]) {
+    let start = maps.iter().map(|&(start, _)| start).min().unwrap_or(usize::MAX);
+    let end = maps.iter().map(|&(start, size)| start.saturating_add(size)).max().unwrap_or(0);
+    MAP_BOUNDS[0].store(start, Relaxed);
+    MAP_BOUNDS[1].store(end, Relaxed);
+}
+
 static MAPS: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
 
 /// Whether `at` lies in a live direct-alloc ReBAR buffer's CPU mapping.
 pub fn is_system(at: usize) -> bool {
     if FIRST.load(Relaxed) == u32::MAX {
+        return false;
+    }
+    if full_enabled() && !in_map_bounds(at, MAP_BOUNDS[0].load(Relaxed), MAP_BOUNDS[1].load(Relaxed)) {
         return false;
     }
     MAPS.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(s, n)| at.wrapping_sub(s) < n)
@@ -450,7 +475,7 @@ pub fn make(object: usize, vtable: usize, len: usize, bind: u16) -> Option<(usiz
         let mut g = state();
         let s = g.get_or_insert_with(State::default);
         s.settle();
-        match room(s, plen, config.most) {
+        match room(s, plen, config.most, false) {
             Ok((slot, offset, map)) => {
                 let address = slot_address(slot) + offset;
                 let system = map + offset as usize;
@@ -525,14 +550,14 @@ fn alloc_slots(s: &mut State, slots: u32) -> Result<u32, RoomErr> {
 
 /// Room for a direct-alloc ReBAR piece of `len` bytes: its slot, offset, and its
 /// buffer's mapping.
-fn room(s: &mut State, len: u64, limit: u64) -> Result<(u32, u64, usize), RoomErr> {
+fn room(s: &mut State, len: u64, limit: u64, vertex: bool) -> Result<(u32, u64, usize), RoomErr> {
     if len > OWN_OVER {
         let size = len
             .checked_add(TAIL)
             .and_then(|v| v.checked_next_multiple_of(1 << 16))
             .ok_or(RoomErr::Other)?;
         let slots = u32::try_from(size.div_ceil(LARGE)).map_err(|_| RoomErr::SlotFull)?;
-        let slot = new_buffer(s, slots, size, false, limit)?;
+        let slot = new_buffer(s, slots, size, false, limit, vertex)?;
         let map = match s.buffers.get(&slot).map(|b| b.kind) {
             Some(BufferKind::Rebar(map)) => map,
             _ => return Err(RoomErr::Other),
@@ -542,7 +567,7 @@ fn room(s: &mut State, len: u64, limit: u64) -> Result<(u32, u64, usize), RoomEr
     let n = (len / UNIT) as u32;
     let mut found = None;
     for (&slot, b) in &mut s.buffers {
-        let (BufferKind::Rebar(map), Some(free)) = (b.kind, b.free.as_mut()) else { continue };
+        let (Some(map), Some(free)) = (rebar_map(b.kind, vertex), b.free.as_mut()) else { continue };
         if let Some(first) = take_units(free, n) {
             found = Some((slot, first, map));
             break;
@@ -551,9 +576,9 @@ fn room(s: &mut State, len: u64, limit: u64) -> Result<(u32, u64, usize), RoomEr
     let (slot, first, map) = match found {
         Some(f) => f,
         None => {
-            let slot = new_buffer(s, 1, SHARED, true, limit)?;
+            let slot = new_buffer(s, 1, SHARED, true, limit, vertex)?;
             let b = s.buffers.get_mut(&slot).ok_or(RoomErr::Other)?;
-            let BufferKind::Rebar(map) = b.kind else { return Err(RoomErr::Other) };
+            let map = rebar_map(b.kind, vertex).ok_or(RoomErr::Other)?;
             let free = b.free.as_mut().ok_or(RoomErr::Other)?;
             (slot, take_units(free, n).ok_or(RoomErr::Other)?, map)
         }
@@ -599,12 +624,45 @@ fn room_uav_default(s: &mut State, len: u64, limit: u64) -> Result<(u32, u64), R
 /// A direct-alloc buffer of `slots` slots and `size` bytes in CPU-mapped
 /// card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`), its host copy object over its
 /// slots' addresses; `shared` with all its units free.
-fn new_buffer(s: &mut State, slots: u32, size: u64, shared: bool, limit: u64) -> Result<u32, RoomErr> {
+fn rebar_map(kind: BufferKind, vertex: bool) -> Option<usize> {
+    match kind {
+        BufferKind::Rebar(map) if !vertex => Some(map),
+        BufferKind::VertexRebar(map) if vertex => Some(map),
+        _ => None,
+    }
+}
+
+pub(super) fn vertex_room(s: &mut State, len: u64, bind: u16) -> Option<(u32, u64, Option<crate::sparse::Span>)> {
+    if !full_enabled() || len > 4 << 20 || bind & 0x180 != 0 {
+        return None;
+    }
+    active()?;
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| {
+        std::env::var("VODKA_DIRECT_VCOPY_MAX_MB").ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(128)
+            .saturating_mul(1 << 20)
+    });
+    let (slot, offset, _) = room(s, len, limit, true).ok()?;
+    Some((slot, offset, None))
+}
+
+static VERTEX_BACKING: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn reserve_vertex_backing(bytes: u64, limit: u64) -> Option<windows::core::IUnknown> {
+    crate::hostmem::reserve(&VERTEX_BACKING, bytes, limit)
+}
+
+fn new_buffer(s: &mut State, slots: u32, size: u64, shared: bool, limit: u64, vertex: bool) -> Result<u32, RoomErr> {
     let slot = alloc_slots(s, slots)?;
     let host = crate::host::host().ok_or(RoomErr::Other)?;
     let over_before = FRAME[n::OVER_BUDGET].load(Relaxed);
     let Some((resource, data)) =
-        host.card_mapped_buffer_budgeted(crate::hostmem::Pool::Copies, size, false, Some(limit))
+        host.card_mapped_buffer_budgeted(
+            if vertex { crate::hostmem::Pool::Geometry } else { crate::hostmem::Pool::Copies },
+            size, vertex, Some(limit), vertex,
+        )
     else {
         let over_after = FRAME[n::OVER_BUDGET].load(Relaxed);
         return Err(if over_after > over_before || BACKING.load(Relaxed).saturating_add(size) > limit {
@@ -626,10 +684,19 @@ fn new_buffer(s: &mut State, slots: u32, size: u64, shared: bool, limit: u64) ->
         }
         crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
     }
-    MAPS.write().unwrap_or_else(|e| e.into_inner()).push((data as usize, size as usize));
+    if !vertex {
+        let mut maps = MAPS.write().unwrap_or_else(|e| e.into_inner());
+        maps.push((data as usize, size as usize));
+        if full_enabled() {
+            publish_map_bounds(&maps);
+        }
+    }
     let free = shared.then(|| std::collections::BTreeMap::from([(0u32, ((size - TAIL) / UNIT) as u32)]));
-    s.buffers.insert(slot, Buffer { resource, slots, free, sparse: None, kind: BufferKind::Rebar(data as usize) });
-    LIVE[2].fetch_add(1, Relaxed);
+    let kind = if vertex { BufferKind::VertexRebar(data as usize) } else { BufferKind::Rebar(data as usize) };
+    s.buffers.insert(slot, Buffer { resource, slots, free, sparse: None, kind });
+    if !vertex {
+        LIVE[2].fetch_add(1, Relaxed);
+    }
     Ok(slot)
 }
 
@@ -637,6 +704,9 @@ fn new_buffer(s: &mut State, slots: u32, size: u64, shared: bool, limit: u64) ->
 /// card memory (`D3D12_HEAP_TYPE_DEFAULT` + `ALLOW_UNORDERED_ACCESS`), its host
 /// copy object over its slots' addresses; `shared` with all its units free.
 fn new_uav_buffer(s: &mut State, slots: u32, size: u64, shared: bool, limit: u64) -> Result<u32, RoomErr> {
+    if full_enabled() && !crate::cardmem::may_place(size) {
+        return Err(RoomErr::BudgetFull);
+    }
     let slot = alloc_slots(s, slots)?;
     let host = crate::host::host().ok_or(RoomErr::Other)?;
     let over_before = FRAME[n::OVER_BUDGET].load(Relaxed);
@@ -676,6 +746,9 @@ pub(super) fn dropped(b: &Buffer) {
             let mut maps = MAPS.write().unwrap_or_else(|e| e.into_inner());
             if let Some(i) = maps.iter().position(|&(s, _)| s == map) {
                 maps.swap_remove(i);
+                if full_enabled() {
+                    publish_map_bounds(&maps);
+                }
                 LIVE[2].fetch_sub(1, Relaxed);
             }
         }
@@ -683,7 +756,7 @@ pub(super) fn dropped(b: &Buffer) {
             LIVE_UAV[2].fetch_sub(1, Relaxed);
             UAV_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
-        BufferKind::Streamed => {}
+        BufferKind::Streamed | BufferKind::VertexRebar(_) => {}
     }
 }
 
@@ -1192,6 +1265,29 @@ mod tests {
         assert!(super::reserve_uav_backing(1, limit).is_none());
         drop(tag);
         assert!(super::reserve_uav_backing(limit, limit).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn rebar_full_switch_and_mapping_bounds() {
+        assert!(!super::full_requested(None));
+        assert!(!super::full_requested(Some("0")));
+        assert!(!super::full_requested(Some("true")));
+        assert!(super::full_requested(Some("1")));
+        assert!(!super::in_map_bounds(0, usize::MAX, 0));
+        assert!(!super::in_map_bounds(99, 100, 200));
+        assert!(super::in_map_bounds(100, 100, 200));
+        assert!(super::in_map_bounds(199, 100, 200));
+        assert!(!super::in_map_bounds(200, 100, 200));
+    }
+
+    #[test]
+    fn rebar_vertex_backing_respects_its_own_budget() -> Result<(), &'static str> {
+        let slab = super::SHARED;
+        let tag = super::reserve_vertex_backing(slab, slab).ok_or("exact vertex slab fit rejected")?;
+        assert!(super::reserve_vertex_backing(1, slab).is_none());
+        drop(tag);
+        assert!(super::reserve_vertex_backing(slab, slab).is_some());
         Ok(())
     }
 

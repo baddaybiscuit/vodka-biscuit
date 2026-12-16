@@ -852,6 +852,22 @@ fn sweep() {
     crate::heapfeed::trim_uploads(finished, now);
 }
 
+/// The most recent fence signal completed by the upload copy queue.
+pub(crate) fn copies_completed() -> u64 {
+    let Some(host) = host() else { return 0 };
+    // SAFETY: the host owns the fence for the lifetime of the device.
+    let value = unsafe { host.copy_fence.GetCompletedValue() };
+    if value == u64::MAX { 0 } else { value }
+}
+
+/// Serialize an idle CPU vertex write with the start of host submissions.
+pub(crate) fn with_idle_vertex_write(write: impl FnOnce() -> bool) -> bool {
+    let Some(host) = host() else { return false };
+    let Ok(_submitted) = host.submitted.try_lock() else { return false };
+    let (started, finished) = submissions();
+    started == finished && write()
+}
+
 /// The number of the last submission finished (waited for, or landed).
 pub(crate) fn finished() -> u64 {
     FINISHED.load(Ordering::Acquire)
@@ -9048,6 +9064,10 @@ impl Host {
                 scatter.before_heap_copy(self);
             }
             self.copy_send(number, copies);
+            if crate::heapfeed::direct_v3_enabled() {
+                self.signal_copies();
+                crate::heapfeed::sent_copy_fence(copies, number, self.copy_sent.load(Ordering::Acquire));
+            }
         });
     }
 
@@ -9479,13 +9499,13 @@ impl Host {
     /// queue goes behind them ([`Host::copies_behind_tiles`]).
     fn pieces_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("pieces_send");
-        let copies = crate::pieces::take();
+        let (copies, vertex_rebar) = crate::pieces::take();
         if copies.is_empty() {
             return;
         }
         crate::sparse::send(self);
         let total_bytes: u64 = copies.iter().fold(0u64, |acc, c| acc.saturating_add(c.len));
-        if self.bulk_copies.is_some() && should_route_bulk_copy(total_bytes, bulk_copy_queue_threshold()) {
+        if !vertex_rebar && self.bulk_copies.is_some() && should_route_bulk_copy(total_bytes, bulk_copy_queue_threshold()) {
             let keys: Vec<usize> = copies.iter().map(|c| c.to.as_raw() as usize).collect();
             self.bulk_copies_behind_tiles();
             let fence_val = self.bulk_copy_send(&copies, keys);
@@ -9504,6 +9524,16 @@ impl Host {
             return;
         }
         self.copies_behind_tiles();
+        if vertex_rebar {
+            for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
+                let value = self.signalled[queue].load(Ordering::Acquire);
+                // SAFETY: these are the host's own queues and fences. The
+                // signals cover prior submissions, ahead of this copy drain.
+                if value != 0 && let Err(err) = unsafe { self.copy_queue.Wait(&self.fences[queue], value) } {
+                    fail(format_args!("the copy queue could not wait for a vertex buffer ({err})"));
+                }
+            }
+        }
         self.copy_send(number, &copies);
         crate::pieces::sent(&copies);
         // Until this submission has finished (it is counted started), whose
@@ -12748,7 +12778,11 @@ impl Host {
                     let copy_touch = if rtas_builds.is_empty() { touch.as_ref() } else { None };
                     self.behind_bulk_copies(queue, copy_touch);
                 }
-                self.send_groups(&mut submitted, queue, &lists, &ends, &rtas_builds)
+                let result = self.send_groups(&mut submitted, queue, &lists, &ends, &rtas_builds);
+                if crate::heapfeed::direct_v3_enabled() && result.is_ok() {
+                    drop(cut_executed.take());
+                }
+                result
             });
             if let Some(ref mut cut_executed) = cut_executed {
                 cut_executed.fire();
@@ -18133,7 +18167,7 @@ impl Host {
         size: u64,
         uav: bool,
     ) -> Option<(ID3D12Resource, *mut u8)> {
-        self.card_mapped_buffer_budgeted(pool, size, uav, None)
+        self.card_mapped_buffer_budgeted(pool, size, uav, None, false)
     }
 
     /// [`Host::card_mapped_buffer_as`] with an optional backing-byte cap
@@ -18144,6 +18178,7 @@ impl Host {
         size: u64,
         uav: bool,
         limit: Option<u64>,
+        vertex: bool,
     ) -> Option<(ID3D12Resource, *mut u8)> {
         if !self.card_mapped_supported() {
             return None;
@@ -18160,13 +18195,21 @@ impl Host {
             Flags: if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
             ..Default::default()
         };
-        let budget = if let Some(limit) = limit {
+        let budget = if limit.is_some() || crate::pieces::rebar::full_enabled() {
             // SAFETY: query for the exact descriptor used below on this device.
             let bytes = unsafe { self.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes };
             if bytes == u64::MAX || bytes < size {
                 return None;
             }
-            Some(crate::pieces::rebar::reserve_backing(bytes, limit)?)
+            let tag = match limit {
+                Some(limit) if vertex => Some(crate::pieces::rebar::reserve_vertex_backing(bytes, limit)?),
+                Some(limit) => Some(crate::pieces::rebar::reserve_backing(bytes, limit)?),
+                None => None,
+            };
+            if crate::pieces::rebar::full_enabled() && !crate::cardmem::may_place(bytes) {
+                return None;
+            }
+            tag
         } else {
             None
         };
@@ -18662,7 +18705,13 @@ fn scoped_inputs<T: Copy>(inputs: impl Iterator<Item = T>, key: impl Fn(T) -> us
 /// from the submission, which holds the buffers or twins through execution.
 pub(crate) fn order_uav_inputs<'a>(list: &ID3D12GraphicsCommandList, inputs: impl Iterator<Item = &'a ID3D12Resource>) {
     if crate::barriers::scoped_barriers()
-        && let Some(unique) = scoped_inputs(inputs, |resource| resource.as_raw() as usize)
+        && let Some(unique) = scoped_inputs(
+            inputs.filter(|resource| {
+                // SAFETY: a live buffer. Legacy scoped UAV barriers require the UAV flag.
+                unsafe { resource.GetDesc().Flags }.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            }),
+            |resource| resource.as_raw() as usize,
+        )
     {
         let barriers: smallvec::SmallVec<[_; 8]> = unique.into_iter().map(uav_barrier_for).collect();
         // SAFETY: open list, borrowed resources live through this call.

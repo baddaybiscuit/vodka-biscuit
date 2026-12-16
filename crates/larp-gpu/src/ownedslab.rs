@@ -181,6 +181,9 @@ static SHARED_COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
 };
+static REBAR_COUNTS: Counts = Counts { live: AtomicU64::new(0), kept: AtomicU64::new(0) };
+static REBAR: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &REBAR_COUNTS, now: None });
+
 static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &COUNTS, now: None });
 static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &SHARED_COUNTS, now: None });
 
@@ -228,6 +231,56 @@ pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(windows::Win32::
     }
     crate::host::note_buffer(if shared { "shared" } else { "unordered access" }, &buffer, size);
     Some((buffer, placed))
+}
+
+pub(crate) fn rebar_shadow_buffer(
+    size: u64,
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, *mut u8, Placed)> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RANGE,
+    };
+    if !crate::pieces::rebar::full_enabled() || size == 0 || size > LARGEST {
+        return None;
+    }
+    let host = crate::host::host()?;
+    if !host.card_mapped_supported() {
+        return None;
+    }
+    let (heap, offset, placed) = place_owned(&REBAR, size, true, || {
+        if !crate::cardmem::may_place(HEAP) {
+            return None;
+        }
+        let mut desc = D3D12_HEAP_DESC {
+            SizeInBytes: HEAP,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        if crate::perf_flags::heap_not_zeroed() {
+            desc.Flags |= D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
+        }
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain heap creation.
+        unsafe { host.device.CreateHeap(&desc, &mut heap) }.ok()?;
+        let heap = heap?;
+        crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
+        Some(heap)
+    })?;
+    // The device must accept UAV placement in GPU_UPLOAD. If it refuses,
+    // the caller uses the existing UAV-capable shadow path.
+    let buffer = host.uav_buffer_from(&heap, offset, size)?;
+    if !crate::poolheap::hold(&buffer, &heap) {
+        return None;
+    }
+    let mut data = std::ptr::null_mut();
+    let read = D3D12_RANGE::default();
+    // SAFETY: the resource is CPU-visible and the mapping is write-only.
+    unsafe { buffer.Map(0, Some(&raw const read), Some(&mut data)) }.ok()?;
+    if data.is_null() {
+        return None;
+    }
+    crate::host::note_buffer("mapped shadow slab", &buffer, size);
+    Some((buffer, data.cast(), placed))
 }
 
 fn properties(shared: bool) -> D3D12_HEAP_PROPERTIES {
