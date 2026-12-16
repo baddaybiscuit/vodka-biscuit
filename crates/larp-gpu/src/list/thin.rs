@@ -268,9 +268,6 @@ fn parse_merge_submit_lists(raw: Option<&str>) -> bool {
 pub(crate) fn merge_submit_lists() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        if crate::rt::async_builds() {
-            return false;
-        }
         if merge_submit_chunks() != MergeChunksMode::Off {
             return true;
         }
@@ -315,8 +312,7 @@ fn parse_chain_small_words(raw: Option<&str>) -> usize {
 pub(crate) fn chain_small() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let enabled = !crate::rt::async_builds()
-            && parse_chain_small_lists(std::env::var("VODKA_CHAIN_SMALL_LISTS").ok().as_deref());
+        let enabled = parse_chain_small_lists(std::env::var("VODKA_CHAIN_SMALL_LISTS").ok().as_deref());
         if enabled {
             tracing::info!(
                 max_held = chain_small_max(),
@@ -1688,6 +1684,8 @@ impl Recording {
     /// eviction could hand the recording to a worker before `run_merged_into`
     /// runs.
     fn try_claim_for_merge(&self) -> bool {
+        // RTAS recording goes through for_external, which materializes its own
+        // back list before attaching the build. It cannot enter a merged run.
         if self.done() || self.back_ptr.load(Acquire) != 0 {
             return false;
         }

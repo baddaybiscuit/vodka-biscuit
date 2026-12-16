@@ -219,6 +219,70 @@ struct RtBuildQueue {
     fence: ID3D12Fence,
     // Assigned under Host::submitted.
     value: std::sync::atomic::AtomicU64,
+    pending: Mutex<RtBuildWaits>,
+}
+
+#[derive(Clone, Copy)]
+enum RtWaitBoundary {
+    Dependency,
+    // The originating flight owns the offloaded list and its resources.
+    Completion,
+}
+
+#[derive(Default)]
+struct RtBuildWaits {
+    queues: [u64; 2],
+    owner: usize,
+}
+
+impl RtBuildWaits {
+    fn defer(&mut self, queue: usize, value: u64) {
+        self.queues = [value; 2];
+        self.owner = queue;
+    }
+
+    fn flush<E>(&mut self, queue: usize, boundary: RtWaitBoundary, wait: impl FnOnce(u64) -> Result<(), E>) -> Result<(), E> {
+        let pending = &mut self.queues[queue];
+        if (matches!(boundary, RtWaitBoundary::Dependency) || self.owner == queue) && *pending != 0 {
+            wait(*pending)?;
+            *pending = 0;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn rtas_deferred_waits_follow_dependencies_and_flight_completion() {
+    use RtWaitBoundary::{Completion, Dependency};
+
+    let mut pending = RtBuildWaits::default();
+    let mut waits = Vec::new();
+    let mut wait = |value| {
+        waits.push(value);
+        Ok::<_, ()>(())
+    };
+
+    pending.defer(0, 3);
+    pending.flush(1, Completion, &mut wait).unwrap();
+    assert_eq!(pending.queues, [3, 3]);
+    pending.flush(0, Completion, &mut wait).unwrap();
+    assert_eq!(pending.queues, [0, 3]);
+    pending.flush(1, Dependency, &mut wait).unwrap();
+    assert_eq!(pending.queues, [0, 0]);
+
+    pending.defer(1, 4);
+    assert_eq!(pending.flush(0, Dependency, |_| Err("wait failed")), Err("wait failed"));
+    for queue in 0..2 {
+        pending.flush(queue, Dependency, &mut wait).unwrap();
+        pending.flush(queue, Dependency, &mut wait).unwrap();
+    }
+    assert_eq!(waits, [3, 3, 4, 4]);
+}
+
+#[derive(Default)]
+struct RtLists {
+    builds: RtBuilds,
+    independent: FastMap<usize, ()>,
 }
 
 type RtBuilds = FastMap<usize, ID3D12CommandList>;
@@ -881,6 +945,7 @@ pub(crate) fn wait_gpu_idle() {
     let Some(Ok(host)) = HOST.get() else {
         return;
     };
+    host.flush_all_rtas_waits();
     let targets = [
         host.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire),
         host.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
@@ -2553,6 +2618,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
                     queue,
                     fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
                     value: std::sync::atomic::AtomicU64::new(0),
+                    pending: Mutex::default(),
                 })
             }) {
                 Ok(lane) => Some(lane),
@@ -2715,6 +2781,7 @@ const DIRTY_CARD_FILLS: u16 = 1 << 11;
 const DIRTY_CARD_DECLARED: u16 = 1 << 12;
 const DIRTY_CARD_CLOSED: u16 = 1 << 13;
 const DIRTY_GPU_WRITES: u16 = 1 << 14;
+const DIRTY_RT_USE: u16 = 1 << 15;
 
 /// A mask can add a second field to one already marked by this recording.
 /// Only skip the atomic update when *all* the requested fields are dirty.
@@ -7167,6 +7234,10 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     if !late() {
         return false;
     }
+    if crate::rt::defer_async_build_wait() && let Some(Ok(host)) = HOST.get() {
+        let _submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        host.flush_all_rtas_waits();
+    }
     let mut line = line();
     if line.line.is_empty() && !line.settling {
         return false;
@@ -11513,12 +11584,30 @@ impl Host {
         self.rtas.is_some()
     }
 
+    fn flush_rtas_wait(&self, queue: usize, boundary: RtWaitBoundary) -> windows::core::Result<()> {
+        if crate::rt::defer_async_build_wait() && let Some(lane) = &self.rtas {
+            lane.pending.lock().unwrap_or_else(|e| e.into_inner()).flush(queue, boundary, |value| {
+                // SAFETY: the build queue has already signalled this value.
+                unsafe { self.queues[queue].Wait(&lane.fence, value) }
+            })?;
+        }
+        Ok(())
+    }
+
+    fn flush_all_rtas_waits(&self) {
+        for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
+            if let Err(error) = self.flush_rtas_wait(queue, RtWaitBoundary::Dependency) {
+                fail(format_args!("could not wait for the RTAS queue ({error})"));
+            }
+        }
+    }
+
     fn execute_with_rtas(
         &self,
         submitted: &mut [u64; 2],
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
-        builds: &RtBuilds,
+        rt: &RtLists,
     ) -> windows::core::Result<()> {
         let execute = |lists: &[Option<ID3D12CommandList>]| {
             if !lists.is_empty() {
@@ -11528,11 +11617,20 @@ impl Host {
             }
         };
         let mut start = 0;
+        let defer = crate::rt::defer_async_build_wait();
         if let Some(lane) = &self.rtas
-            && !builds.is_empty()
+            && (defer || !rt.builds.is_empty())
         {
+            let mut pending = defer && lane.pending.lock().unwrap_or_else(|e| e.into_inner()).queues[queue] != 0;
             for (i, list) in lists.iter().enumerate() {
-                let Some(build) = list.as_ref().and_then(|list| builds.get(&(list.as_raw() as usize))) else { continue };
+                let key = list.as_ref().map(|list| list.as_raw() as usize);
+                if pending && !key.is_some_and(|key| rt.independent.contains_key(&key)) {
+                    execute(&lists[start..i]);
+                    self.flush_rtas_wait(queue, RtWaitBoundary::Dependency)?;
+                    start = i;
+                    pending = false;
+                }
+                let Some(build) = key.and_then(|key| rt.builds.get(&key)) else { continue };
                 let other = crate::queues::other(queue);
                 rtas_handoff(
                     || {
@@ -11554,6 +11652,10 @@ impl Host {
                         Ok::<_, windows::core::Error>(value)
                     },
                     |value| {
+                        if defer {
+                            lane.pending.lock().unwrap_or_else(|e| e.into_inner()).defer(queue, value);
+                            return Ok(());
+                        }
                         // SAFETY: the compute signal is queued. Either title
                         // queue can read structures via descriptors.
                         unsafe {
@@ -11563,6 +11665,7 @@ impl Host {
                     },
                 )?;
                 start = i + 1;
+                pending = defer;
             }
         }
         execute(&lists[start..]);
@@ -11578,9 +11681,9 @@ impl Host {
         submitted: &mut [u64; 2],
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
-        builds: &RtBuilds,
+        rt: &RtLists,
     ) -> windows::core::Result<u64> {
-        self.execute_with_rtas(submitted, queue, lists, builds)?;
+        self.execute_with_rtas(submitted, queue, lists, rt)?;
         #[cfg(feature = "diagnostics")]
         {
             let other = crate::queues::other(queue);
@@ -11591,6 +11694,7 @@ impl Host {
         }
         #[cfg(not(feature = "diagnostics"))]
         crate::queues::sent(queue, false);
+        self.flush_rtas_wait(queue, RtWaitBoundary::Completion)?;
         self.signal(submitted, queue)
     }
 
@@ -11608,7 +11712,7 @@ impl Host {
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
-        builds: &RtBuilds,
+        rt: &RtLists,
     ) -> windows::core::Result<(Vec<u64>, u64)> {
         let actions = plan_group_actions(ends);
         let mut marks = Vec::with_capacity(ends.len());
@@ -11616,7 +11720,8 @@ impl Host {
         for action in actions {
             match action {
                 GroupAction::ExecuteAndSignal(a, b) => {
-                    self.execute_with_rtas(submitted, queue, &lists[a..b], builds)?;
+                    self.execute_with_rtas(submitted, queue, &lists[a..b], rt)?;
+                    self.flush_rtas_wait(queue, RtWaitBoundary::Dependency)?;
                     marks.push(self.signal(submitted, queue)?);
                     crate::queues::marked(queue);
                     start = b;
@@ -11626,12 +11731,13 @@ impl Host {
                     marks.push(prev);
                 }
                 GroupAction::SignalEmpty => {
+                    self.flush_rtas_wait(queue, RtWaitBoundary::Dependency)?;
                     marks.push(self.signal(submitted, queue)?);
                     crate::queues::marked(queue);
                 }
             }
         }
-        let last = self.send_lists(submitted, queue, &lists[start..], builds)?;
+        let last = self.send_lists(submitted, queue, &lists[start..], rt)?;
         Ok((marks, last))
     }
 
@@ -12030,6 +12136,7 @@ impl Host {
     /// own, and writes those and the swap chain's buffer: nothing a flight
     /// lands, so it is no flight and nothing settles for it.
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+        self.flush_rtas_wait(crate::queues::GRAPHICS, RtWaitBoundary::Dependency)?;
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
             crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
@@ -12133,6 +12240,7 @@ impl Host {
     /// landing thread never takes it); `why` one of the `WHY_` places.
     /// Nothing happens if nothing flies.
     fn settle(&self, _submitted: &mut [u64; 2], why: usize) {
+        self.flush_all_rtas_waits();
         if !late() {
             return;
         }
@@ -12430,7 +12538,7 @@ impl Host {
             }
             Some(waits)
         });
-        let mut rtas_builds = RtBuilds::default();
+        let mut rt = RtLists::default();
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
@@ -12507,7 +12615,9 @@ impl Host {
                 if self.rtas.is_some()
                     && let Some(build) = list.rtas_build.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
                 {
-                    rtas_builds.insert(native.as_raw() as usize, (*build.list).clone());
+                    rt.builds.insert(native.as_raw() as usize, (*build.list).clone());
+                } else if crate::rt::defer_async_build_wait() && !own && !list.has_dirty(DIRTY_RT_USE) {
+                    rt.independent.insert(native.as_raw() as usize, ());
                 }
                 lists.push(Some(native));
             }
@@ -12777,10 +12887,10 @@ impl Host {
                 if !fast_present {
                     self.behind_copies(queue);
                     // RTAS descriptors can name input GPU addresses indirectly.
-                    let copy_touch = if rtas_builds.is_empty() { touch.as_ref() } else { None };
+                    let copy_touch = if rt.builds.is_empty() { touch.as_ref() } else { None };
                     self.behind_bulk_copies(queue, copy_touch);
                 }
-                let result = self.send_groups(&mut submitted, queue, &lists, &ends, &rtas_builds);
+                let result = self.send_groups(&mut submitted, queue, &lists, &ends, &rt);
                 if crate::heapfeed::direct_v3_enabled() && result.is_ok() {
                     drop(cut_executed.take());
                 }
@@ -12889,7 +12999,7 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group, &rtas_builds).and_then(|value| {
+                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group, &rt).and_then(|value| {
                     self.card_sent(crate::queues::GRAPHICS);
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
                 });
@@ -13727,6 +13837,12 @@ impl HostList {
     }
 
     /// Keeps the compute list and allocator alive until the prefix's flight retires.
+    pub(crate) fn note_rt_use(&self) {
+        if crate::rt::defer_async_build_wait() {
+            self.mark_dirty(DIRTY_RT_USE);
+        }
+    }
+
     pub(crate) fn set_rtas_build(&self, build: HostList) {
         *self.rtas_build.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(build));
     }

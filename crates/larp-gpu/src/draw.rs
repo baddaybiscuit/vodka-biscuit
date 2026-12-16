@@ -5604,6 +5604,9 @@ impl State {
             if plan.memory || plan.structures {
                 crate::bvh::walker_bound(&stage.shader.hash);
             }
+            if plan.structures || stage.heap_structures || stage.walks_listed {
+                list.note_rt_use();
+            }
             if stage.walks_listed {
                 crate::rt::walks_bound(&stage.shader.hash);
             }
