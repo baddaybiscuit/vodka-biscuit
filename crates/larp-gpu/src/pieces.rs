@@ -235,6 +235,8 @@ enum BufferKind {
     Streamed,
     /// Direct-alloc ReBAR buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`), with its CPU mapping.
     Rebar(usize),
+    /// Mapped backing for a streamed piece with a separate system copy.
+    VertexRebar(usize),
     /// Direct-alloc GPU-only UAV buffer (`D3D12_HEAP_TYPE_DEFAULT` + `ALLOW_UNORDERED_ACCESS`).
     UavDefault,
 }
@@ -331,6 +333,7 @@ struct State {
     resting: VecDeque<(u64, Rest)>,
     /// Copies waiting for the next submission, and their bytes.
     copies: Vec<crate::host::CopyUp>,
+    vertex_rebar_copies: bool,
     bytes: u64,
     upload: Option<Upload>,
     next_id: u64,
@@ -755,7 +758,8 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 }
             }
         }
-        let Some((slot, offset, span)) = s.room(plen) else {
+        let vertex = if kind == Kind::VertexCopy { rebar::vertex_room(s, plen, bind) } else { None };
+        let Some((slot, offset, span)) = vertex.or_else(|| s.room(plen)) else {
             add(REFUSED, 1);
             return None;
         };
@@ -837,6 +841,27 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     if len == 0 {
         return;
     }
+    if rebar::full_enabled() && crate::host::with_idle_vertex_write(|| {
+        let guard = state();
+        let Some(s) = guard.as_ref() else { return false };
+        let Some(p) = s.pieces.get(&address).filter(|p| p.id == id && !p.written) else { return false };
+        let Some(buffer) = s.buffers.get(&p.slot) else { return false };
+        let BufferKind::VertexRebar(map) = buffer.kind else { return false };
+        if s.copies.iter().any(|copy| copy.to == buffer.resource) {
+            return false;
+        }
+        // SAFETY: this subrange belongs to the piece. The submission guard
+        // and idle check exclude GPU access while the bytes are being written.
+        let into = unsafe { std::slice::from_raw_parts_mut((map + (p.offset + at) as usize) as *mut u8, len) };
+        if !crate::host::read_title(system as *const u8, into) {
+            add(UNREADABLE, 1);
+        }
+        // SAFETY: publish WC stores before another submission can run.
+        unsafe { std::arch::x86_64::_mm_sfence() };
+        true
+    }) {
+        return;
+    }
     wait_for_room(len as u64);
     let upload = upload(len as u64);
     let Some((buffer, offset, data)) = upload else {
@@ -858,6 +883,9 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         return;
     };
     let (to, offset_in) = to;
+    s.vertex_rebar_copies |= s.pieces.get(&address)
+        .and_then(|p| s.buffers.get(&p.slot))
+        .is_some_and(|b| matches!(b.kind, BufferKind::VertexRebar(_)));
     s.copies.push(crate::host::CopyUp {
         class: crate::host::CopyClass::Pieces,
         to,
@@ -896,18 +924,19 @@ fn release_room(len: u64) {
 
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
 /// ahead of its lists).
-pub(crate) fn take() -> Vec<crate::host::CopyUp> {
+pub(crate) fn take() -> (Vec<crate::host::CopyUp>, bool) {
     let mut g = state();
-    let Some(s) = g.as_mut() else { return Vec::new() };
+    let Some(s) = g.as_mut() else { return (Vec::new(), false) };
     s.settle();
     let copies = std::mem::take(&mut s.copies);
+    let vertex_rebar = std::mem::take(&mut s.vertex_rebar_copies);
     let had = s.bytes;
     s.bytes = 0;
     drop(g);
     if had != 0 {
         DRAINED.notify_all();
     }
-    copies
+    (copies, vertex_rebar)
 }
 
 /// The title finished writing a vertex copy whose vertex buffer uses `len`

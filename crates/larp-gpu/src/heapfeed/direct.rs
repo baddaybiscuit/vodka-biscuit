@@ -62,6 +62,18 @@ const SPAN: usize = 64 << 10;
 /// Stripe size when `VODKA_HEAP_DIRECT_V2=1` is active (4 KiB): shrinks false
 /// stripe contention for bump-allocated writes.
 const V2_SPAN: usize = 4 << 10;
+const V3_SPAN: usize = 256;
+const COPY_FENCE: u64 = 1 << 63;
+static COPIES_DONE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn v3_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| v3_requested(std::env::var("VODKA_HEAP_DIRECT_V3").ok().as_deref()))
+}
+
+fn v3_requested(value: Option<&str>) -> bool {
+    value.is_some_and(parse_bool_env)
+}
 
 fn parse_bool_env(val: &str) -> bool {
     let v = val.trim();
@@ -92,15 +104,19 @@ fn requested(value: Option<&str>) -> bool {
 /// tickets, and late `heapfeed::cut` immediately before `send_groups`. Read once.
 pub(crate) fn v2_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VODKA_HEAP_DIRECT_V2").is_ok_and(|v| parse_bool_env(&v)))
+    v3_enabled() || *ON.get_or_init(|| std::env::var("VODKA_HEAP_DIRECT_V2").is_ok_and(|v| parse_bool_env(&v)))
 }
 
 pub(crate) fn span_for_v2(v2: bool) -> usize {
     if v2 { V2_SPAN } else { SPAN }
 }
 
+fn span_for_modes(v2: bool, v3: bool) -> usize {
+    if v3 { V3_SPAN } else { span_for_v2(v2) }
+}
+
 fn active_span() -> usize {
-    span_for_v2(v2_enabled())
+    span_for_modes(v2_enabled(), v3_enabled())
 }
 
 /// Whether the fed heap may be made in CPU-mapped card memory: requires
@@ -163,15 +179,29 @@ impl Marks {
 
     /// Heap offsets `[from, to)` (`from < to`) against submissions cut up to
     /// `cut` and finished up to `finished`.
+    #[cfg(test)]
     fn check(&self, from: usize, to: usize, finished: u64, cut: u64) -> Verdict {
+        self.check_with_copies(from, to, finished, cut, |_| 0)
+    }
+
+    fn check_with_copies(
+        &self, from: usize, to: usize, finished: u64, cut: u64, mut copies_done: impl FnMut(u64) -> u64,
+    ) -> Verdict {
         let mut verdict = Verdict::InPlace;
         for s in self.stripes_of(from, to) {
             let (Some(c), Some(d)) = (self.copy.get(s), self.direct.get(s)) else { return Verdict::CopyPending };
             let (c, d) = (c.load(Relaxed), d.load(Relaxed));
-            if !may_write(c, d, finished, cut) {
-                if c > finished {
-                    return Verdict::CopyPending;
-                }
+            let landed = if c == PENDING {
+                false
+            } else if c & COPY_FENCE != 0 {
+                c & !COPY_FENCE <= copies_done(c & !COPY_FENCE)
+            } else {
+                c <= finished
+            };
+            if !landed {
+                return Verdict::CopyPending;
+            }
+            if !may_write(0, d, finished, cut) {
                 verdict = Verdict::InFlight;
             }
         }
@@ -365,7 +395,18 @@ pub(super) fn may(from: usize, to: usize) -> bool {
         COUNTS[5].fetch_add((to - from) as u64, Relaxed);
         return false;
     }
-    let verdict = m.check(from, to, crate::host::finished(), CUT.load(Relaxed));
+    let mut done = None;
+    let cached = COPIES_DONE.load(Relaxed);
+    let verdict = m.check_with_copies(from, to, crate::host::finished(), CUT.load(Relaxed), |fence| {
+        if fence <= cached {
+            return cached;
+        }
+        *done.get_or_insert_with(|| {
+            let value = cached.max(crate::host::copies_completed());
+            COPIES_DONE.fetch_max(value, Relaxed);
+            value
+        })
+    });
     let bytes = (to - from) as u64;
     match verdict {
         Verdict::InPlace => {}
@@ -400,6 +441,27 @@ pub(super) fn queued(from: usize, to: usize) {
 
 /// Submission `number`'s take of the queued copies (heap-relative offsets).
 /// Under the feed's lock.
+/// Convert only marks still owned by this drain. A producer may already
+/// have queued a newer write while the copy list was being recorded.
+pub(super) fn sent_copy_fence(ranges: impl Iterator<Item = (u64, u64)>, number: u64, fence: u64) {
+    if let Some(marks) = MARKS.get() {
+        marks.use_copy_fence(ranges, number, fence);
+    }
+}
+
+impl Marks {
+    fn use_copy_fence(&self, ranges: impl Iterator<Item = (u64, u64)>, number: u64, fence: u64) {
+        debug_assert!(fence < COPY_FENCE - 1);
+        for (at, len) in ranges.filter(|&(_, len)| len != 0) {
+            for sector in self.stripes_of(at as usize, (at + len) as usize) {
+                if let Some(mark) = self.copy.get(sector) {
+                    let _ = mark.compare_exchange(number, COPY_FENCE | fence, Relaxed, Relaxed);
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn sent(ranges: impl Iterator<Item = (u64, u64)>, number: u64) {
     if let Some(m) = MARKS.get() {
         m.sent(ranges, number);
@@ -541,6 +603,32 @@ pub(super) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{Marks, PENDING, SPAN, Verdict, mapped_heap_allowed, may_write};
+
+    #[test]
+    fn v3_is_opt_in_and_uses_independent_copy_and_graphics_fences() {
+        assert!(!super::v3_requested(None));
+        assert!(!super::v3_requested(Some("0")));
+        assert!(super::v3_requested(Some("1")));
+        assert!(super::v3_requested(Some(" true ")));
+
+        assert_eq!(super::span_for_modes(true, false), 4096);
+        let span = super::span_for_modes(true, true);
+        assert_eq!(span, 256);
+        let marks = Marks::with_span(4096, span);
+        marks.sent([(0, 4096)].into_iter(), 0);
+        marks.wrote(256, 512, 10);
+        marks.queued(0, 256);
+        marks.sent([(0, 256)].into_iter(), 11);
+        marks.use_copy_fence([(0, 256)].into_iter(), 11, 5);
+        assert_eq!(marks.check_with_copies(0, 256, 10, 11, |_| 4), Verdict::CopyPending);
+        assert_eq!(marks.check_with_copies(0, 256, 10, 11, |_| 5), Verdict::InPlace);
+        assert_eq!(marks.check_with_copies(256, 512, 10, 11, |_| 5), Verdict::InFlight);
+        assert_eq!(marks.check_with_copies(512, 768, 10, 11, |_| 5), Verdict::InPlace);
+
+        marks.queued(0, 256);
+        marks.use_copy_fence([(0, 256)].into_iter(), 11, 5);
+        assert_eq!(marks.check_with_copies(0, 256, 11, 11, |_| 5), Verdict::CopyPending);
+    }
 
     #[test]
     fn extending_a_staged_copy_marks_the_next_stripe_until_completion() {

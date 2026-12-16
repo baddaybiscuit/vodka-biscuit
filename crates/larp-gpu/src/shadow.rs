@@ -2694,12 +2694,18 @@ impl Shadow {
         // maps, written in place at first use and closes ([`objdirect`]); else, or where it
         // cannot be made, as before.
         let direct = if crate::bufobj::direct_wanted() {
-            host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true).filter(|(_, map)| !map.is_null())
+            crate::ownedslab::rebar_shadow_buffer(size)
+                .map(|(buffer, map, placed)| (buffer, map, Some(placed)))
+                .or_else(|| {
+                    host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
+                        .filter(|(_, map)| !map.is_null())
+                        .map(|(buffer, map)| (buffer, map, None))
+                })
         } else {
             None
         };
         let (buffer, object_direct, slab) = match direct {
-            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
+            Some((buffer, map, placed)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), placed),
             None => match crate::ownedslab::shadow_buffer(size, false) {
                 Some((buffer, placed)) => (buffer, None, Some(placed)),
                 None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
