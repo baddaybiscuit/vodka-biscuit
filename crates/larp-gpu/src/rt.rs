@@ -5780,6 +5780,7 @@ fn record_jobs(
     // promotes to COPY_SOURCE if the continuation copies out a size.
     let sizes = split.as_ref().filter(|split| split.used).map_or(l, |split| {
         split.resume.note_gpu_work();
+        split.resume.note_rt_use();
         &split.resume
     });
     give_sizes(sizes, post.as_ref(), &jobs, &descs);
