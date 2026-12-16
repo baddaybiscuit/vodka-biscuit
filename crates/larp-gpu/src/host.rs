@@ -3251,6 +3251,32 @@ impl PlanePass {
 /// scissor and topology and puts none of them back: the list records
 /// nothing of the title's after it, or has the title's state set again
 /// (`HostList::pass_state_left`).
+// The depth-twin pass writes depth with stencil testing disabled.
+fn plane_pass_dsv_flags(format: DXGI_FORMAT) -> D3D12_DSV_FLAGS {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+    };
+
+    match format {
+        DXGI_FORMAT_D24_UNORM_S8_UINT | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => {
+            D3D12_DSV_FLAG_READ_ONLY_STENCIL
+        }
+        _ => D3D12_DSV_FLAG_NONE,
+    }
+}
+
+#[test]
+fn plane_pass_dsv_keeps_stencil_read_only() {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    for format in [DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT] {
+        assert_eq!(plane_pass_dsv_flags(format), D3D12_DSV_FLAG_READ_ONLY_STENCIL);
+    }
+    for format in [DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D32_FLOAT] {
+        assert_eq!(plane_pass_dsv_flags(format), D3D12_DSV_FLAG_NONE);
+    }
+}
+
 fn record_plane_pass(
     clean: Option<(&LazyTwinCache, TwinSync)>,
     range: [u32; 6],
@@ -3314,6 +3340,7 @@ fn record_plane_pass(
             let target = D3D12_DEPTH_STENCIL_VIEW_DESC {
                 Format: format,
                 ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
+                Flags: plane_pass_dsv_flags(format),
                 Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
                     Texture2DArray: D3D12_TEX2D_ARRAY_DSV {
                         MipSlice: mip,
@@ -3321,7 +3348,6 @@ fn record_plane_pass(
                         ArraySize: 1,
                     },
                 },
-                ..Default::default()
             };
             let target = host.dsv(depth, Some(&target));
             let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));

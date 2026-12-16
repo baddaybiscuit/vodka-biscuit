@@ -823,7 +823,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read_with(count, groups, read, scoped_buffer_barriers_enabled(), |resource| {
         let shadow = resolve_host_buffer(resource)?;
         let raw = shadow.buffer.as_raw();
-        Some((raw, Some(shadow)))
+        Some((raw, resource_allows_uav(&shadow.buffer), Some(shadow)))
     });
 }
 
@@ -832,7 +832,7 @@ fn read_with(
     groups: *const u8,
     read: &mut Read,
     scoped_buffers: bool,
-    mut resolve_buffer: impl FnMut(usize) -> Option<(*mut core::ffi::c_void, Option<std::sync::Arc<crate::shadow::Shadow>>)>,
+    mut resolve_buffer: impl FnMut(usize) -> Option<(*mut core::ffi::c_void, bool, Option<std::sync::Arc<crate::shadow::Shadow>>)>,
 ) {
     read.kept.clear();
     read.dropped = [0; 2];
@@ -885,7 +885,9 @@ fn read_with(
                             && g.sync[0] != SYNC_NONE
                             && g.sync[1] != SYNC_NONE
                             && buffer_takes(g)
-                            && let Some((raw, copy)) = resolve_buffer(r.resource)
+                            && let Some((raw, allows_uav, copy)) = resolve_buffer(r.resource)
+                            // Keep the full dependency global if either side needs UAV access.
+                            && (allows_uav || (g.access[0] | g.access[1]) & ACCESS_UNORDERED_ACCESS == 0)
                             && !raw.is_null()
                         {
                             read.orders_indirect |= g.orders_indirect();
@@ -3717,6 +3719,20 @@ mod copy_source_layout_tests {
     }
 
     #[test]
+    fn card_copy_strips_uav_access_on_non_uav_sources() {
+        let src = 0x1000usize as *mut core::ffi::c_void;
+        let dst = 0x2000usize as *mut core::ffi::c_void;
+        for compute in [false, true] {
+            let (before, n) = card_copy_barriers_before_with(compute, Some(src), false, dst, false);
+            assert_eq!(n, 1);
+            assert_eq!(before[0].access, [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE]);
+            let (after, n) = card_copy_barriers_after_with(compute, Some(src), false, dst);
+            assert_eq!(n, 2);
+            assert_eq!(after[1].access, [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST]);
+        }
+    }
+
+    #[test]
     fn card_copy_barriers_synchronize_source_and_slab_for_direct_and_compute_lists() {
         let src = 0x1000usize as *mut core::ffi::c_void;
         let dst = 0x2000usize as *mut core::ffi::c_void;
@@ -3957,7 +3973,7 @@ mod scoped_buffer_barrier_tests {
         };
         let mut read = Read::default();
         read_with(1, std::ptr::from_ref(&group).cast(), &mut read, false, |_| {
-            Some((fake_host_ptr(0xDEAD_BEEF), None))
+            Some((fake_host_ptr(0xDEAD_BEEF), true, None))
         });
         assert!(read.buffers.is_empty());
         assert_eq!(
@@ -3967,6 +3983,28 @@ mod scoped_buffer_barrier_tests {
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
             }]
         );
+    }
+
+    #[test]
+    fn scoped_non_uav_buffer_keeps_uav_dependencies_global() {
+        for side in 0..2 {
+            let mut rec = BufferRecord {
+                sync: [SYNC_ALL; 2],
+                access: [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE],
+                resource: 0x1000,
+                offset: 0,
+                size: u64::MAX,
+            };
+            rec.access[side] |= ACCESS_UNORDERED_ACCESS;
+            let group = Group { kind: GROUP_BUFFER, count: 1, records: std::ptr::from_ref(&rec).cast() };
+            let mut read = Read::default();
+            read_with(1, std::ptr::from_ref(&group).cast(), &mut read, true, |_| {
+                Some((fake_host_ptr(0x1000), false, None))
+            });
+            assert!(read.buffers.is_empty());
+            assert_eq!(read.kept.len(), 1);
+            assert_eq!(read.kept[0].access, rec.access);
+        }
     }
 
     #[test]
@@ -3986,7 +4024,7 @@ mod scoped_buffer_barrier_tests {
         };
         let mut read = Read::default();
         read_with(1, std::ptr::from_ref(&group).cast(), &mut read, true, |res| {
-            (res == 0x1000).then_some((host, None))
+            (res == 0x1000).then_some((host, true, None))
         });
         assert!(read.kept.is_empty());
         assert!(read.orders_indirect);
@@ -4052,7 +4090,7 @@ mod scoped_buffer_barrier_tests {
         };
         let mut read = Read::default();
         read_with(1, std::ptr::from_ref(&group).cast(), &mut read, true, |res| {
-            (res == 0x1000).then_some((host, None))
+            (res == 0x1000).then_some((host, true, None))
         });
 
         assert_eq!(read.buffers.len(), 1);
