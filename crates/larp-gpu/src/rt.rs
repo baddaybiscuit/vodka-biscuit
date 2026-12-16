@@ -4916,6 +4916,25 @@ pub(crate) fn async_builds() -> bool {
     *ENABLED.get_or_init(|| parse_rtas_async(std::env::var("VODKA_RTAS_ASYNC").ok().as_deref()))
 }
 
+fn parse_rtas_defer_wait(async_enabled: bool, raw: Option<&str>) -> bool {
+    async_enabled && parse_rtas_async(raw)
+}
+
+pub(crate) fn defer_async_build_wait() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_rtas_defer_wait(async_builds(), std::env::var("VODKA_RTAS_ASYNC_DEFER_WAIT").ok().as_deref())
+    })
+}
+
+#[test]
+fn rtas_defer_wait_requires_both_switches() {
+    assert!(!parse_rtas_defer_wait(false, Some("1")));
+    assert!(!parse_rtas_defer_wait(true, None));
+    assert!(!parse_rtas_defer_wait(true, Some("off")));
+    assert!(parse_rtas_defer_wait(true, Some(" YES ")));
+}
+
 #[test]
 fn rtas_async_requires_an_explicit_enable() {
     for raw in [None, Some(""), Some("0"), Some("OFF"), Some("invalid")] {

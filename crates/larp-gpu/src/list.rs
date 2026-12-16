@@ -288,6 +288,7 @@ pub(crate) fn with_recording<R>(
         let host = list.host.as_ref()?;
         host.note_gpu_work();
         host.bump_indirect_epoch();
+        host.note_rt_use();
         Some(f(host, &mut list.state))
     })
 }
@@ -324,6 +325,7 @@ pub(crate) fn with_rt_recording(
         let current = list.host.as_ref()?;
         current.note_gpu_work();
         current.bump_indirect_epoch();
+        current.note_rt_use();
         let mut split = fresh_list(current.compute).zip(fresh_list(true)).map(|(resume, build)| RtSplit {
             resume,
             build,
