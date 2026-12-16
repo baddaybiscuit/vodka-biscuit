@@ -2727,6 +2727,7 @@ pub(crate) struct HostList {
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
     held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    pub(crate) readable_cache: Mutex<crate::draw::ReadableCache>,
     /// Direct-mapped recent `(copy_ptr, wanted)` cache for [`HostList::uses`]
     /// so repeat draws hitting the same MRTs/depth/SRV textures skip locking
     /// `self.named` and hashing into `FastMap`.
@@ -8537,6 +8538,7 @@ impl Host {
                 deferred: Mutex::default(),
                 rtas_build: Mutex::default(),
                 held_lately: Default::default(),
+                readable_cache: Mutex::default(),
                 used_lately_copy: Default::default(),
                 used_lately_wanted: Default::default(),
                 scratch: Mutex::default(),
@@ -13591,6 +13593,7 @@ impl HostList {
     /// What the list kept for its last recording goes. Only after the
     /// list's last submission finished.
     fn clear(&self) {
+        self.invalidate_readable();
         if crate::rt::async_builds() {
             self.rtas_build.lock().unwrap_or_else(|e| e.into_inner()).take();
         }
@@ -13788,6 +13791,7 @@ impl HostList {
 
     /// A synchronization-only command recorded natively.
     pub(crate) fn note_gpu_barrier_work(&self) {
+        self.invalidate_readable();
         self.note_gpu_commands(|| true);
     }
 
@@ -13886,7 +13890,14 @@ impl HostList {
     /// indirect argument buffers.
     #[inline(always)]
     pub(crate) fn bump_indirect_epoch(&self) {
+        self.invalidate_readable();
         self.indirect_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn invalidate_readable(&self) {
+        if crate::tablefill::descriptor_fastpath() {
+            self.readable_cache.lock().unwrap_or_else(|e| e.into_inner()).invalidate();
+        }
     }
 
     /// Current indirect-argument invalidation epoch for this recording.
@@ -13905,6 +13916,9 @@ impl HostList {
         &self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>,
         wanted: u32, image_stores: bool,
     ) -> bool {
+        if wanted != crate::draw::DESCRIPTOR_SHADER_READ {
+            self.invalidate_readable();
+        }
         let write = wanted & WRITE_STATES != 0;
         let twin_write = write && (image_stores || !twin_uav_precise());
         if twin_write && (twin_versioning() || twin_uav_precise()) {
@@ -14033,6 +14047,7 @@ impl HostList {
     /// texture for the order between the host queues ([`Touch`]), as
     /// written where the entry says so.
     pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
+        self.invalidate_readable();
         self.mark_dirty(DIRTY_NAMED | DIRTY_ENTRIES);
         if lazy_depth_twins_any_on()
             && written
@@ -14508,6 +14523,7 @@ impl HostList {
     /// far: a call into the kernel for some 480 bytes, 14,042 times a frame
     /// in one run (6.8 MB; "moves 19 ms" with the refreshes' own reads).
     pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize, from: StepFrom) {
+        self.invalidate_readable();
         let mut deferred = self.deferred();
         deferred
             .copies
@@ -14690,6 +14706,7 @@ impl HostList {
     /// constant view whose source is in the transient pool:
     /// `crate::fillclose`.)
     pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize, from: StepFrom) {
+        self.invalidate_readable();
         // A piece's address is not memory: its system copy is read
         // (`crate::pieces`). A `DEFAULT` UAV piece has no CPU mapping.
         let Some(src) = crate::pieces::readable(src as u64, len as u64, crate::pieces::Reader::Fill) else {
@@ -15339,6 +15356,7 @@ impl HostList {
     /// Runs `work` when the list is submitted, in order with its copies.
     /// `work` may write title memory (refreshes after it copy again).
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
+        self.invalidate_readable();
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.refreshed.clear();

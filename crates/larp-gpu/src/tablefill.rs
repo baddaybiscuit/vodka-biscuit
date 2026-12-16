@@ -126,13 +126,19 @@ pub(crate) const CLASS_SHIFT: u32 = 16;
 /// The entry's index in the table.
 pub(crate) const INDEX: u32 = 0xFFFF;
 
-fn batch_requested(value: Option<&str>) -> bool {
+fn descriptor_switch_requested(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
 pub(crate) fn batch_compare() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| batch_requested(std::env::var("VODKA_DESC_BATCH_CMP").ok().as_deref()))
+    *ENABLED.get_or_init(|| descriptor_switch_requested(std::env::var("VODKA_DESC_BATCH_CMP").ok().as_deref()))
+}
+
+pub(crate) fn descriptor_fastpath() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    !cfg!(feature = "diagnostics")
+        && *ENABLED.get_or_init(|| descriptor_switch_requested(std::env::var("VODKA_DESC_FASTPATH").ok().as_deref()))
 }
 
 thread_local! {
@@ -158,6 +164,7 @@ thread_local! {
 /// and the first said.
 pub fn filled(table: u64, layout: u64) {
     add(N::Fills, 1);
+    #[cfg(feature = "diagnostics")]
     if layout != 0 {
         // SAFETY: the layout the title's fill has just read, title data.
         let [a, b] = unsafe { [((layout + 10) as *const u8).read(), ((layout + 12) as *const u8).read()] };
@@ -329,11 +336,11 @@ mod layout_tests {
     use super::*;
 
     #[test]
-    fn batch_compare_requires_exact_opt_in() {
+    fn descriptor_switches_require_exact_opt_in() {
         for value in [None, Some(""), Some("0"), Some("true"), Some(" 1")] {
-            assert!(!batch_requested(value));
+            assert!(!descriptor_switch_requested(value));
         }
-        assert!(batch_requested(Some("1")));
+        assert!(descriptor_switch_requested(Some("1")));
     }
 
     #[test]

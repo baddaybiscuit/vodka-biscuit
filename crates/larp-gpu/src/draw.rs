@@ -1264,6 +1264,10 @@ impl TableSnapshot {
         }
         self.entries.clear();
         self.entries.reserve(n);
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let simd = crate::tablefill::descriptor_fastpath() && std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        let simd = false;
         let mut changed = 0;
         for base in (0..n).step_by(4) {
             let end = (base + 4).min(n);
@@ -1276,11 +1280,16 @@ impl TableSnapshot {
                 crate::descriptor::record_from_words(record)?;
                 self.entries.push(record);
             }
-            if self.entries[base..end] != built.records[base..end] {
+            if !simd && self.entries[base..end] != built.records[base..end] {
                 for i in base..end {
                     changed |= u64::from(self.entries[i] != built.records[i]) << i;
                 }
             }
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if simd {
+            // SAFETY: the runtime feature check above found AVX2.
+            changed = unsafe { descriptor_changes_avx2(&self.entries, &built.records) };
         }
         Some(changed)
     }
@@ -9555,7 +9564,10 @@ impl State {
                 && built.live == self.live.serial()
                 && built.heap == heap_key
                 && built.carry_counts_match(count, now.moved);
-            let changes = if from_before && !cfg!(feature = "diagnostics") && tablefill::batch_compare() {
+            let changes = if from_before
+                && !cfg!(feature = "diagnostics")
+                && (tablefill::batch_compare() || tablefill::descriptor_fastpath())
+            {
                 snapshot.dense_changes(built, count, in_heap, read)
             } else {
                 None
@@ -11752,6 +11764,150 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
 /// gets its refresh step, which stands until the list's refreshes are
 /// emptied. Shaders' writes through a copy whose writes do not stay are
 /// declared at every use.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn descriptor_changes_avx2(current: &[[u64; 4]], previous: &[[u64; 4]]) -> u64 {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let mut changed = 0;
+    for (i, (current, previous)) in current.iter().zip(previous).enumerate() {
+        // SAFETY: both references cover 32 bytes and the loads allow unaligned addresses.
+        let (current, previous) = unsafe {
+            (_mm256_loadu_si256(current.as_ptr().cast()), _mm256_loadu_si256(previous.as_ptr().cast()))
+        };
+        let equal = _mm256_cmpeq_epi32(current, previous);
+        changed |= u64::from(_mm256_movemask_epi8(equal) != -1) << i;
+    }
+    changed
+}
+
+pub(crate) const DESCRIPTOR_SHADER_READ: u32 = 0x40 | 0x80;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadableKey {
+    Buffer { shadow: usize, address: u64, len: u64 },
+    Texture { resource: u64, copy: usize },
+}
+
+pub(crate) struct ReadableCache {
+    generation: u64,
+    slots: [Option<ReadableKey>; 128],
+}
+
+impl Default for ReadableCache {
+    fn default() -> Self {
+        Self { generation: 0, slots: [None; 128] }
+    }
+}
+
+impl ReadableCache {
+    fn slot(key: ReadableKey) -> usize {
+        let (object, offset) = match key {
+            ReadableKey::Buffer { shadow, address, len } => (shadow as u64, address.rotate_right(8) ^ len),
+            ReadableKey::Texture { resource, copy } => (copy as u64, resource.rotate_right(4)),
+        };
+        (((object >> 4) ^ offset).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 57) as usize
+    }
+
+    fn contains(&self, key: ReadableKey) -> bool {
+        Self::probe(key).any(|slot| self.slots[slot] == Some(key))
+    }
+
+    fn probe(key: ReadableKey) -> impl Iterator<Item = usize> {
+        let start = Self::slot(key);
+        (0..4).map(move |offset| (start + offset) & 127)
+    }
+
+    fn insert(&mut self, key: ReadableKey, generation: u64) {
+        if self.generation == generation {
+            let slot = Self::probe(key)
+                .find(|&slot| self.slots[slot].is_none() || self.slots[slot] == Some(key))
+                .unwrap_or_else(|| Self::slot(key));
+            self.slots[slot] = Some(key);
+        }
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.slots.fill(None);
+    }
+}
+
+/// Returns whether the read was already recorded.
+fn record_readable(list: &HostList, key: Option<ReadableKey>, record: impl FnOnce()) -> bool {
+    let Some(key) = key else {
+        record();
+        return false;
+    };
+    let cache = || list.readable_cache.lock().unwrap_or_else(|e| e.into_inner());
+    let generation = {
+        let cache = cache();
+        if cache.contains(key) {
+            return true;
+        }
+        cache.generation
+    };
+    record();
+    cache().insert(key, generation);
+    false
+}
+
+#[cfg(test)]
+mod descriptor_fastpath_tests {
+    use super::*;
+
+    #[test]
+    fn readable_cache_distinguishes_ranges_and_rejects_stale_inserts() {
+        let mut cache = ReadableCache::default();
+        let first = ReadableKey::Buffer { shadow: 0x1000, address: 0x2000, len: 32 };
+        let overlap = ReadableKey::Buffer { shadow: 0x1000, address: 0x2000, len: 64 };
+        let texture = ReadableKey::Texture { resource: 0x2000, copy: 0x1000 };
+        let generation = cache.generation;
+        for key in [first, overlap, texture] {
+            assert!(!cache.contains(key));
+            cache.insert(key, generation);
+            assert!(cache.contains(key));
+        }
+
+        cache.invalidate();
+        for key in [first, overlap, texture] {
+            cache.insert(key, generation);
+            assert!(!cache.contains(key));
+            cache.insert(key, cache.generation);
+            assert!(cache.contains(key));
+        }
+    }
+
+    #[test]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    fn avx2_mask_matches_scalar_at_every_byte_and_slot() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let previous = [[u64::MAX, 0, 0x1234, 0x8000_0000_0000_0000]; 64];
+        let compare = |current: &[[u64; 4]]| {
+            let scalar = current.iter().zip(&previous).enumerate().fold(0, |mask, (i, (a, b))| {
+                mask | (u64::from(a != b) << i)
+            });
+            // SAFETY: AVX2 was detected above.
+            assert_eq!(unsafe { descriptor_changes_avx2(current, &previous) }, scalar);
+        };
+        compare(&previous[..2]);
+        compare(&previous);
+        compare(&[[0; 4]; 64]);
+        for slot in 0..64 {
+            for byte in 0..32 {
+                let mut current = previous;
+                current[slot][byte / 8] ^= 0x80 << ((byte % 8) * 8);
+                compare(&current);
+            }
+        }
+    }
+}
+
 fn readable(
     list: &HostList,
     kind: ResourceType,
@@ -11844,8 +12000,15 @@ fn readable(
         // declare: the fed heap. Through any other copy they are declared at
         // every use.
         let declared = kind == ResourceType::Uav && !shadow.writes_stay();
+        // Uploaded objects must check for an open write lock on every use.
+        // Resolve the copy first so a changed mapping cannot hit an old entry.
+        let key = (crate::tablefill::descriptor_fastpath() && kind != ResourceType::Uav && !shadow.has_uploaded())
+            .then(|| ReadableKey::Buffer { shadow: std::sync::Arc::as_ptr(shadow) as usize, address, len });
         if shadow.only_held() {
-            let _first = shadow.owned_use(list, address, len, Ask::sized(who, len));
+            let mut _first = false;
+            record_readable(list, key, || {
+                _first = shadow.owned_use(list, address, len, Ask::sized(who, len));
+            });
             steady = match (shadow.uploaded(), declared) {
                 (_, true) => None,
                 (true, false) => Some(Steady::Object),
@@ -11858,7 +12021,7 @@ fn readable(
                 drawstat::add(drawstat::OWNED_OBJECT, u64::from(matches!(steady, Some(Steady::Object))));
             }
         } else {
-            shadow.refresh(list, address, len, Ask::sized(who, len));
+            record_readable(list, key, || shadow.refresh(list, address, len, Ask::sized(who, len)));
             if !declared {
                 steady = Some(Steady::Read);
             }
@@ -11932,8 +12095,15 @@ fn readable(
                     CAST_USE.with_borrow_mut(|c| c.read(*resource))
                 };
                 if !written_here {
-                    const SHADER_READ: u32 = 0x40 | 0x80;
-                    list.uses(this, copy, SHADER_READ);
+                    let key = (crate::tablefill::descriptor_fastpath()
+                        && placed.is_none() && alias.is_none() && !side.cast
+                        && copy.rest().is_none() && copy.flags() & 0x2 == 0)
+                        .then(|| ReadableKey::Texture { resource: *resource as u64, copy: std::sync::Arc::as_ptr(copy) as usize });
+                    if record_readable(list, key, || {
+                        list.uses(this, copy, DESCRIPTOR_SHADER_READ);
+                    }) {
+                        list.note_gpu_commands(|| true);
+                    }
                 }
                 // Read again in the list, the note stands until a texture
                 // of the list is written: but a view placed by the title,

@@ -2737,6 +2737,7 @@ impl Shadow {
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     #[track_caller]
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        list.invalidate_readable();
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
         self.place.wrote();
         // The fed heap: what shaders write stays in its card buffer, and

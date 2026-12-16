@@ -61,6 +61,7 @@ const RECORD: usize = 32;
 /// diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
     "VODKA_DESC_BATCH_CMP",
+    "VODKA_DESC_FASTPATH",
     "VODKA_VRS",
     "VODKA_VRS_MESH",
     "VODKA_TWIN_PLANE_TILES",
