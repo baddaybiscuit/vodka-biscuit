@@ -72,6 +72,7 @@ const DEPTH_READ: u32 = 0x20;
 thread_local! {
     /// While a stage's tables are walked (`State::bind`): whether that
     /// stage's shader can store to buffers (`Translated::stores`).
+    static IMAGE_STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     static STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// The grid of pixels last read after a draw on this thread
     /// (`State::cells_after`): the host list, the target and the grid's
@@ -5608,6 +5609,7 @@ impl State {
             if plan.memory && !plan.structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
                 return false;
             }
+            IMAGE_STORES.set(t.stores_images || t.replaced);
             STORES.set(t.stores);
             #[cfg(feature = "diagnostics")]
             crate::nullviews::begin();
@@ -5627,6 +5629,7 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             crate::nullviews::end(stage.shader.stage, &stage.shader.hash);
+            IMAGE_STORES.set(true);
             STORES.set(true);
             if plan.lists && list_view.is_none() {
                 self.scratch.made = made;
@@ -6810,7 +6813,7 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
-        list.note_gpu_commands(|| {
+        list.note_shader_commands(|| precise_bindings(p), || {
             p.stages.first().is_some_and(|stage| {
                 let shader = stage.translated();
                 if crate::host::twin_versioning() {
@@ -7657,10 +7660,12 @@ impl State {
             let cells = self.cells_before(list);
             #[cfg(feature = "diagnostics")]
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
-            list.note_gpu_work();
+            self.note_shader_work(list);
             list.bump_indirect_epoch();
+            let shading = mesh_vrs_on().then(|| self.begin_vrs(list));
             // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
             unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            drop(shading);
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -10669,7 +10674,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
-            list.note_gpu_work();
+            self.note_shader_work(list);
             let shading = self.begin_vrs(list);
             // SAFETY: an open list with everything set.
             unsafe {
@@ -10856,7 +10861,7 @@ impl State {
             let recorded = self.record_before(list, false, || {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
-            list.note_gpu_work();
+            self.note_shader_work(list);
             let shading = self.begin_vrs(list);
             // SAFETY: an open list with everything set.
             unsafe {
@@ -11164,7 +11169,7 @@ impl State {
             list.bump_indirect_epoch();
             self.rect_indirect_cache = None;
         }
-        list.note_gpu_work();
+        self.note_shader_work(list);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -11206,7 +11211,8 @@ impl State {
             }
             self.sent.forget(true, param);
         } else {
-            let _shading = matches!(kind, DRAW | INDEXED).then(|| self.begin_vrs(list));
+            let _shading = (matches!(kind, DRAW | INDEXED) || (kind == MESH && mesh_vrs_on()))
+                .then(|| self.begin_vrs(list));
             unsafe {
                 list.list.ExecuteIndirect(
                     signature,
@@ -11972,7 +11978,7 @@ fn readable(
                 crate::skinstat::written(*resource as usize, &d);
             }
             if let Some(copy) = &side.copy {
-                list.uses(*resource as This, copy, UNORDERED_ACCESS);
+                list.uses_with_image_stores(*resource as This, copy, UNORDERED_ACCESS, IMAGE_STORES.get());
                 match &side.twin {
                     // Unordered access to a depth texture is its colour
                     // twin's, which holds what the texture does from the
@@ -14187,6 +14193,15 @@ mod promoted_stage_cache_tests {
 }
 
 
+pub(crate) fn vrs_pipeline_enabled(mesh: bool, mesh_enabled: bool, has_rate: bool) -> bool {
+    has_rate && (!mesh || mesh_enabled)
+}
+
+pub(crate) fn mesh_vrs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::host::parse_switch(std::env::var_os("VODKA_VRS_MESH").as_deref()))
+}
+
 fn parse_vrs(value: Option<&str>) -> Option<D3D12_SHADING_RATE> {
     match value?.trim() {
         "1" | "2x1" => Some(D3D12_SHADING_RATE_2X1),
@@ -14253,6 +14268,14 @@ impl State {
 
 #[test]
 fn vrs_runtime_guards() {
+    use std::ffi::OsStr;
+    assert!(!crate::host::parse_switch(None));
+    assert!(!crate::host::parse_switch(Some(OsStr::new("true"))));
+    assert!(crate::host::parse_switch(Some(OsStr::new("1"))));
+    assert!(!vrs_pipeline_enabled(true, false, true));
+    assert!(!vrs_pipeline_enabled(true, true, false));
+    assert!(vrs_pipeline_enabled(true, true, true));
+    assert!(vrs_pipeline_enabled(false, false, true));
     assert_eq!(parse_vrs(None), None);
     assert_eq!(parse_vrs(Some("0")), None);
     assert_eq!(parse_vrs(Some("4x4")), None);
@@ -14264,4 +14287,32 @@ fn vrs_runtime_guards() {
     assert!(!vrs_geometry(640., 480., 1, &[2, 3]));
     assert!(!vrs_geometry(1920., 1080., 0, &[2, 3]));
     assert!(!vrs_geometry(1920., 1080., 1, &[]));
+}
+
+// Texture UAVs in fixed tables go through readable() and HostList::uses.
+// Dynamic heap indexing, replacements and address stores have no such proof.
+fn precise_bindings(p: &HostPipeline) -> bool {
+    use larp_shader::native::{ResourceType, RootType};
+    !p.stages.is_empty() && p.stages.iter().all(|stage| {
+        let t = stage.translated();
+        !t.replaced && !t.stores_by_address && (!t.stores_images || {
+            let mut fixed = false;
+            for u in &t.used {
+                if u.kind == ResourceType::Uav {
+                    if u.root != RootType::Table { return false; }
+                    fixed = true;
+                }
+            }
+            fixed && t.plan().tables.iter().all(|table| table.indexed.is_empty())
+        })
+    })
+}
+
+impl State {
+    fn note_shader_work(&self, list: &HostList) {
+        list.note_shader_commands(
+            || crate::pipeline::peek_host_pipeline(self.pipeline as This).is_some_and(|p| precise_bindings(p)),
+            || false,
+        );
+    }
 }

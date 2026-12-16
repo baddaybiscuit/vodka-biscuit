@@ -62,6 +62,9 @@ const RECORD: usize = 32;
 const RUNTIME_ONLY: &[&str] = &[
     "VODKA_DESC_BATCH_CMP",
     "VODKA_VRS",
+    "VODKA_VRS_MESH",
+    "VODKA_TWIN_PLANE_TILES",
+    "VODKA_TWIN_UAV_PRECISE",
     "VODKA_SPLIT_FIT",
     "VODKA_BLAS_FAST_TRACE_FIT",
     "VODKA_TLAS_FAST_TRACE",
@@ -1011,7 +1014,10 @@ mod tests {
 
     #[test]
     fn batch_two_switches_are_runtime_only() {
-        for key in ["VODKA_VRS", "VODKA_BLAS_FAST_TRACE_FIT", "VODKA_SPLIT_FIT"] {
+        for key in [
+            "VODKA_VRS", "VODKA_VRS_MESH", "VODKA_TWIN_PLANE_TILES", "VODKA_TWIN_UAV_PRECISE",
+            "VODKA_BLAS_FAST_TRACE_FIT", "VODKA_SPLIT_FIT",
+        ] {
             assert!(RUNTIME_ONLY.contains(&key));
             assert!(!affects_blobs(OsStr::new(key)));
         }

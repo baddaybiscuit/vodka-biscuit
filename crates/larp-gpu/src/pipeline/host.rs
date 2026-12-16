@@ -1828,6 +1828,29 @@ impl HostPipeline {
         } else {
             Cow::Borrowed(g.describe())
         };
+        // Both graphics paths require a known non-discarding pixel shader.
+        let vrs_safe = crate::draw::vrs_pipeline_enabled(
+            mesh.is_some(), crate::draw::mesh_vrs_on(), crate::draw::vrs_rate().is_some(),
+        )
+            && g.is_depth_tested_geometry()
+            && g.targets.NumRenderTargets >= 2
+            && g.samples.Count == 1
+            && vrs_depth_allowed(mesh.is_some(), g.depth.DepthWriteMask, g.depth.DepthFunc)
+            && !g.blend.AlphaToCoverageEnable.as_bool()
+            && !g.blend.RenderTarget.iter().any(|t| t.BlendEnable.as_bool())
+            && bound.get(1).is_some_and(|s| {
+                let t = s.translated();
+                t.ps_depth_only_safe && !t.replaced && !t.stores && !t.stores_by_address
+                    && !t.stores_images && t.host.root_uavs.is_empty()
+                    && !t.used.iter().any(|u| u.kind == larp_shader::native::ResourceType::Uav)
+            })
+            && dxils.get(1).and_then(|d| d.as_deref()).is_some_and(|bytes| {
+                larp_shader::Container::parse(bytes).ok()
+                    .and_then(|ps| ps.part(larp_shader::FourCC::ISG1)
+                        .and_then(|p| parse_dxbc_sig(p.data))
+                        .map(|inputs| inputs.iter().all(|e| e.sys_val == 0 || e.rw_mask == 0)))
+                    .unwrap_or(false)
+            });
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name(
@@ -1848,7 +1871,7 @@ impl HostPipeline {
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
-                vrs_safe: false,
+                vrs_safe,
                 bind_trace: BindTrace::new(name),
                 compute: false,
                 mesh: true,
@@ -1997,28 +2020,7 @@ impl HostPipeline {
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
         Some(HostPipeline {
-            vrs_safe: crate::draw::vrs_rate().is_some()
-                && g.is_depth_tested_geometry()
-                && g.targets.NumRenderTargets >= 2
-                && g.samples.Count == 1
-                && g.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ZERO
-                && matches!(g.depth.DepthFunc, D3D12_COMPARISON_FUNC_LESS | D3D12_COMPARISON_FUNC_GREATER
-                    | D3D12_COMPARISON_FUNC_LESS_EQUAL | D3D12_COMPARISON_FUNC_GREATER_EQUAL)
-                && !g.blend.AlphaToCoverageEnable.as_bool()
-                && !g.blend.RenderTarget.iter().any(|t| t.BlendEnable.as_bool())
-                && bound.get(1).is_some_and(|s| {
-                    let t = s.translated();
-                    t.ps_depth_only_safe && !t.replaced && !t.stores && !t.stores_by_address
-                        && !t.stores_images && t.host.root_uavs.is_empty()
-                        && !t.used.iter().any(|u| u.kind == larp_shader::native::ResourceType::Uav)
-                })
-                && dxils.get(1).and_then(|d| d.as_deref()).is_some_and(|bytes| {
-                    larp_shader::Container::parse(bytes).ok()
-                        .and_then(|ps| ps.part(larp_shader::FourCC::ISG1)
-                            .and_then(|p| parse_dxbc_sig(p.data))
-                            .map(|inputs| inputs.iter().all(|e| e.sys_val == 0 || e.rw_mask == 0)))
-                        .unwrap_or(false)
-                }),
+            vrs_safe,
             bind_trace: BindTrace::new(blob),
             compute: false,
             mesh: false,
@@ -3264,4 +3266,24 @@ mod tests {
         };
         assert_ne!(k1, k14);
     }
+}
+
+// Mesh G-buffers can write depth or consume a prepass with EQUAL. Keep
+// the existing vertex policy unchanged.
+fn vrs_depth_allowed(mesh: bool, writes: D3D12_DEPTH_WRITE_MASK, test: D3D12_COMPARISON_FUNC) -> bool {
+    (mesh || writes == D3D12_DEPTH_WRITE_MASK_ZERO)
+        && (matches!(test, D3D12_COMPARISON_FUNC_LESS | D3D12_COMPARISON_FUNC_GREATER
+            | D3D12_COMPARISON_FUNC_LESS_EQUAL | D3D12_COMPARISON_FUNC_GREATER_EQUAL)
+            || (mesh && test == D3D12_COMPARISON_FUNC_EQUAL))
+}
+
+#[test]
+fn mesh_vrs_depth_policy() {
+    let all = D3D12_DEPTH_WRITE_MASK_ALL;
+    let zero = D3D12_DEPTH_WRITE_MASK_ZERO;
+    assert!(vrs_depth_allowed(true, all, D3D12_COMPARISON_FUNC_GREATER));
+    assert!(vrs_depth_allowed(true, zero, D3D12_COMPARISON_FUNC_EQUAL));
+    assert!(!vrs_depth_allowed(true, zero, D3D12_COMPARISON_FUNC_ALWAYS));
+    assert!(!vrs_depth_allowed(false, all, D3D12_COMPARISON_FUNC_GREATER));
+    assert!(!vrs_depth_allowed(false, zero, D3D12_COMPARISON_FUNC_EQUAL));
 }
