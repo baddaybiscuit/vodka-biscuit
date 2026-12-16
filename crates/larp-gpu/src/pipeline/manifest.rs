@@ -747,10 +747,13 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 
 /// The settings a translation runs with, matching `crate::shader_cache::build`.
 fn translation_settings() -> [u8; 32] {
-    translation_settings_for(larp_shader::emit::host_float_bits())
+    translation_settings_for(
+        larp_shader::emit::host_float_bits(),
+        super::host::shadow_ps_strip_enabled(),
+    )
 }
 
-fn translation_settings_for(float_bits: u32) -> [u8; 32] {
+fn translation_settings_for(float_bits: u32, strip_ps: bool) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
     crate::descriptor::host::probe_view_limit();
@@ -759,6 +762,7 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
     hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
     hash.update(&float_bits.to_le_bytes());
+    hash.update(&[u8::from(strip_ps)]);
     crate::shader_cache::hash_amd_settings(&mut hash);
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
@@ -859,6 +863,26 @@ fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, V
 mod tests {
     use super::*;
 
+    #[test]
+    fn shadow_ps_changes_warm_identity() {
+        let mut parts = parts();
+        parts.translation = translation_settings_for(0, false);
+        let unstripped = parts.identity();
+        let key = [1; 16];
+        let unstripped_blob = [2; 16];
+        let stripped_blob = [3; 16];
+        let blobs_on_disk = [unstripped_blob, stripped_blob];
+        let manifest = encode(&unstripped, vec![(key, unstripped_blob)]);
+        let lookup = |identity| {
+            let blob = decode(&manifest, identity).and_then(|entries| entries.get(&key).copied());
+            warm_decision(Mode::On, true, blob.is_some(), blob.is_some_and(|name| blobs_on_disk.contains(&name)))
+        };
+
+        assert_eq!(lookup(&unstripped), Warm::Skip);
+        parts.translation = translation_settings_for(0, true);
+        assert_eq!(lookup(&parts.identity()), Warm::Normal);
+    }
+
     fn encode(identity: &[u8; IDENTITY], entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
         let mut bytes = snapshot(identity, entries.into_iter());
         finish_snapshot(&mut bytes);
@@ -897,9 +921,9 @@ mod tests {
 
     #[test]
     fn a_host_float_mode_changes_the_translation_identity() {
-        assert_ne!(translation_settings_for(0), translation_settings_for(1));
-        assert_ne!(translation_settings_for(1), translation_settings_for(0b111));
-        assert_eq!(translation_settings_for(0b101), translation_settings_for(0b101));
+        assert_ne!(translation_settings_for(0, false), translation_settings_for(1, false));
+        assert_ne!(translation_settings_for(1, false), translation_settings_for(0b111, false));
+        assert_eq!(translation_settings_for(0b101, false), translation_settings_for(0b101, false));
     }
 
     #[test]

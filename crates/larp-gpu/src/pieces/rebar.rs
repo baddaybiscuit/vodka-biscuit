@@ -1,5 +1,6 @@
-//! `VODKA_DIRECT_ALLOC=1` and `VODKA_DIRECT_ALLOC_UAV=1` (both default off):
-//! direct GPU buffer allocation for write-combined heap buffer objects.
+//! `VODKA_DIRECT_ALLOC=1` enables direct GPU buffer allocation for
+//! write-combined heap buffer objects. The optional UAV extension is disabled
+//! pending staging upload ordering with GPU submissions.
 //!
 //! Ported from biscuit (`iron-biscuit-bl-rebar`, commits `0f902905` and
 //! `3cea2d00`, licence GPL-3.0-or-later), extended with Phase 3 pure-GPU UAV
@@ -95,12 +96,28 @@ fn parse_uav_max_mb(raw: Option<&str>) -> u64 {
         .saturating_mul(1 << 20)
 }
 
+// A queued consumer may not have a fence yet. Keep UAVs on the normal
+// allocation path until staging uploads participate in submission ordering.
+fn uav_staging_enabled(requested: bool) -> bool {
+    if requested {
+        tracing::warn!("ignoring VODKA_DIRECT_ALLOC_UAV: staging uploads lack queue ordering");
+    }
+    false
+}
+
+#[test]
+fn requested_uav_staging_stays_disabled() {
+    let candidate = RebarCandidate { class: TAKEN, uav_default: true };
+    assert!(uav_default_eligible(candidate, 0x80, true));
+    assert!(!uav_default_eligible(candidate, 0x80, uav_staging_enabled(true)));
+}
+
 fn config() -> Option<&'static Config> {
     static CONFIG: OnceLock<Option<Config>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
             let rebar_on = std::env::var("VODKA_DIRECT_ALLOC").as_deref() == Ok("1");
-            let uav = std::env::var("VODKA_DIRECT_ALLOC_UAV").as_deref() == Ok("1");
+            let uav = uav_staging_enabled(std::env::var("VODKA_DIRECT_ALLOC_UAV").as_deref() == Ok("1"));
             if !rebar_on && !uav {
                 return None;
             }
@@ -719,7 +736,7 @@ pub fn freed(at: usize) -> bool {
 /// `+0x18` is an unmapped reserved piece VA), allocate a transient CPU staging
 /// buffer so the title never page-faults, and upload it on [`unlock_uav_default`].
 pub fn lock_uav_default(ptr: u64, len: usize, read: bool) -> Option<usize> {
-    if !is_direct_va(ptr) {
+    if len == 0 || !is_direct_va(ptr) {
         return None;
     }
     let (address, id, offset, upload_len) = {

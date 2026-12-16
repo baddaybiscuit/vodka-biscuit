@@ -629,10 +629,29 @@ fn quick_weight(lists: &[This], threshold: u64) -> u64 {
     total
 }
 
+// An untranslated draw may refresh a different shadow of any prefix write.
+// Without tail ranges we must assume overlap, including implicit refreshes.
+fn stream_independent(s: &Summary) -> bool {
+    !s.run && s.writes.is_empty() && s.title_writes.is_empty() && s.reads.is_empty()
+}
+
+#[test]
+fn sendprep_unknown_draw_tail_may_refresh_an_alias() {
+    let mut prefix = Summary::default();
+    assert!(stream_independent(&prefix));
+    prefix.writes.push((1, 100, 200));
+    let mut ranges = Prefix::default();
+    ranges.take(std::slice::from_ref(&prefix));
+    let mut tail = Summary::default();
+    tail.reads.push((2, 150, 250, K_REFRESH));
+    assert_eq!(rest_reason(&ranges, &[tail]), Some(CUT_READ_REFRESH));
+    assert!(!stream_independent(&prefix));
+}
+
 /// Checks whether an already-translated prefix is safe to stream immediately
 /// under `VODKA_THIN_STREAM_SUBMIT=1`:
 /// - no memory-value wait (`cut_list`)
-/// - no setup sync (`has_setup_sync`)
+/// - no setup sync (`has_setup_sync`) or deferred title-memory access
 /// - no readback-buffered texture write and no owed first-copy (`first_copy_list`)
 pub(crate) fn prefix_safe_for_stream(prefix: &[This]) -> bool {
     if prefix.is_empty() {
@@ -647,9 +666,16 @@ pub(crate) fn prefix_safe_for_stream(prefix: &[This]) -> bool {
         for h in crate::list::host_lists_of(list) {
             let d = h.deferred();
             if let Some(prepared) = d.prepared() {
+                if !stream_independent(&prepared.summary) {
+                    return false;
+                }
                 textures.extend_from_slice(&prepared.textures);
-            } else {
-                textures.extend(d.wrote.keys().copied());
+                continue;
+            }
+            let mut summary = Summary::default();
+            add_host(&mut summary, &d, None, &mut textures);
+            if !stream_independent(&summary) {
+                return false;
             }
         }
         tex_ends.push(textures.len());

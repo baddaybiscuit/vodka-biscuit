@@ -1575,11 +1575,11 @@ impl Recording {
     }
 
     fn has_stream_hazard(&self) -> bool {
-        self.prelude_hazard.load(Acquire) & (HAZARD_STREAM | HAZARD_SYNC_CACHE) != 0
+        self.prelude_hazard.load(Acquire) & (HAZARD_STREAM | HAZARD_SYNC_CACHE | HAZARD_PRELUDE_SETUP) != 0
     }
 
     fn has_stream_hazard_v2(&self) -> bool {
-        self.prelude_hazard.load(Acquire) & HAZARD_STREAM != 0
+        self.prelude_hazard.load(Acquire) & (HAZARD_STREAM | HAZARD_PRELUDE_SETUP) != 0
     }
 
     #[cfg(test)]
@@ -2554,7 +2554,7 @@ impl SubmittedBatch {
             return None;
         }
         // Tail safety: never stream a prefix ahead of any tail list that
-        // records a pipeline sync, value wait/write, copy, or query resolve,
+        // records a pipeline sync, value wait/write, setup upload, copy, or query resolve,
         // or a non-front list whose ops were not tracked by `Front`.
         for slot in &self.slots[prefix..] {
             match slot {
@@ -5652,6 +5652,23 @@ mod upload_tests {
             f.hand_over_with(true, false, 0);
             assert!(rec.has_stream_hazard(), "expected HAZARD_STREAM for op {hazard_op}");
         }
+    }
+
+    #[test]
+    fn upload_only_tail_blocks_both_stream_modes() {
+        let mut front = super::Front::default();
+        front.begin(0, std::ptr::null());
+        let upload = Box::new(super::Upload {
+            block: vec![0; 64],
+            place: 0,
+            size: 64,
+            _lifetime: None,
+        });
+        front.put(super::UPLOAD, &[Box::into_raw(upload) as u64]);
+        let rec = front.recording.clone().unwrap();
+        front.hand_over_with(true, false, 0);
+        assert!(rec.has_stream_hazard());
+        assert!(rec.has_stream_hazard_v2());
     }
 
     #[test]
