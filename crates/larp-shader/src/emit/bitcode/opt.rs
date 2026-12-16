@@ -19857,19 +19857,19 @@ mod pr3145_tests {
         // Default off: coalesces distant loads into 1 wide load.
         TEST_LOAD_DISTANCE.set(Some(None));
         let mut s_off = build_distant();
-        s_off.m.coalesce_raw_loads();
+        s_off.m.coalesce_raw_loads(false);
         assert_eq!(count_raw_loads(&s_off.m), 1);
 
         // Enabled with max_dist=4: refuses merging across 9 intervening insts.
         TEST_LOAD_DISTANCE.set(Some(Some(4)));
         let mut s_on = build_distant();
-        s_on.m.coalesce_raw_loads();
+        s_on.m.coalesce_raw_loads(false);
         assert_eq!(count_raw_loads(&s_on.m), 2);
 
         // Enabled with max_dist=32: allows merging across 9 intervening ALU insts.
         TEST_LOAD_DISTANCE.set(Some(Some(32)));
         let mut s_near = build_distant();
-        s_near.m.coalesce_raw_loads();
+        s_near.m.coalesce_raw_loads(false);
         assert_eq!(count_raw_loads(&s_near.m), 1);
 
         // Intervening texture sample op: refused even when distance is tiny.
@@ -19891,7 +19891,7 @@ mod pr3145_tests {
         s_tex.m.store(b, ptr, sum);
         s_tex.m.terminate(b, Term::Ret);
         TEST_LOAD_DISTANCE.set(Some(Some(32)));
-        s_tex.m.coalesce_raw_loads();
+        s_tex.m.coalesce_raw_loads(false);
         assert_eq!(count_raw_loads(&s_tex.m), 2, "must refuse coalesce across intervening texture sample");
 
         TEST_LOAD_DISTANCE.set(None);
@@ -20552,25 +20552,25 @@ mod pr3145_tests {
 
         // Long distance (>32 insts): OFF hoists to entry (1 handle); ON stays phase-local (2 handles).
         let mut s_off = build(35, false);
-        with_blackwell_occupancy(false, || s_off.m.place_descriptors());
+        with_blackwell_occupancy(false, || s_off.m.place_descriptors(super::DescMode::Full));
         assert_eq!(count_heap_handles(&s_off.m), 1);
 
         let mut s_on = build(35, false);
-        with_blackwell_occupancy(true, || s_on.m.place_descriptors());
+        with_blackwell_occupancy(true, || s_on.m.place_descriptors(super::DescMode::Full));
         assert_eq!(count_heap_handles(&s_on.m), 2);
 
         // Intervening texture/sample op: OFF hoists (1 + 1 tex handle = 2); ON refuses (2 + 1 tex handle = 3).
         let mut s_tex_off = build(2, true);
-        with_blackwell_occupancy(false, || s_tex_off.m.place_descriptors());
+        with_blackwell_occupancy(false, || s_tex_off.m.place_descriptors(super::DescMode::Full));
         assert_eq!(count_heap_handles(&s_tex_off.m), 2);
 
         let mut s_tex_on = build(2, true);
-        with_blackwell_occupancy(true, || s_tex_on.m.place_descriptors());
+        with_blackwell_occupancy(true, || s_tex_on.m.place_descriptors(super::DescMode::Full));
         assert_eq!(count_heap_handles(&s_tex_on.m), 3);
 
         // Short distance (<=32 insts, no texture op): ON still hoists (1 handle).
         let mut s_short_on = build(4, false);
-        with_blackwell_occupancy(true, || s_short_on.m.place_descriptors());
+        with_blackwell_occupancy(true, || s_short_on.m.place_descriptors(super::DescMode::Full));
         assert_eq!(count_heap_handles(&s_short_on.m), 1);
     }
 

@@ -3977,6 +3977,37 @@ struct Described {
     swap: bool,
 }
 
+fn parse_rt_opaque_fast(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+// The guest OPAQUE bit is the only proof available to both prebuild and build.
+// Preserve it even if host translation drops it. Never infer opacity from the
+// vertex format or NO_DUPLICATE_ANYHIT_INVOCATION, or override ray flags.
+fn preserve_rt_opaque(guest: u32, mut host: D3D12_RAYTRACING_GEOMETRY_FLAGS, enabled: bool)
+    -> D3D12_RAYTRACING_GEOMETRY_FLAGS
+{
+    if enabled && guest & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0 as u32 != 0 {
+        host.0 |= D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0;
+    }
+    host
+}
+
+#[test]
+fn rt_opaque_fast_requires_explicit_opt_in_and_guest_proof() {
+    for value in [None, Some("0"), Some(""), Some("true"), Some("census")] {
+        assert!(!parse_rt_opaque_fast(value));
+    }
+    assert!(parse_rt_opaque_fast(Some("1")));
+    for guest in 0..8 {
+        let translated = D3D12_RAYTRACING_GEOMETRY_FLAGS(guest as i32 & 2);
+        assert_eq!(preserve_rt_opaque(guest, translated, false), translated);
+        let restored = preserve_rt_opaque(guest, translated, true);
+        assert_eq!(restored.0, guest as i32 & 3);
+        assert_eq!(preserve_rt_opaque(guest, restored, true), restored);
+    }
+}
+
 /// The geometry description (56 bytes: type, flags, transform, index format, vertex format,
 /// index count, vertex count, index buffer, vertex buffer, stride) at `g` in host form, reading
 /// no buffer: what the build takes ([`geometry`] sets its addresses) and the prebuild sizes
@@ -4016,10 +4047,12 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
         53 => (DXGI_FORMAT_R16_UINT, indices / 3 * 3),
         _ => return Err(Refusal::IndexFormat),
     };
+    static OPAQUE_FAST: OnceLock<bool> = OnceLock::new();
+    let opaque_fast = *OPAQUE_FAST.get_or_init(|| parse_rt_opaque_fast(std::env::var("VODKA_RT_OPAQUE_FAST").ok().as_deref()));
     let present = |yes: bool| if yes { stand_in } else { 0 };
     let desc = D3D12_RAYTRACING_GEOMETRY_DESC {
         Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-        Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(flags as i32 & 3),
+        Flags: preserve_rt_opaque(flags, D3D12_RAYTRACING_GEOMETRY_FLAGS(flags as i32 & 3), opaque_fast),
         Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
             Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
                 Transform3x4: present(transform != 0),

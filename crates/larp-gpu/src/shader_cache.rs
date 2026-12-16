@@ -1007,6 +1007,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hot_profiles_switch_is_in_shader_build_key() {
+        assert!(larp_shader::SWITCHES.contains(&"VODKA_HOT_PROFILES_V75"));
+        assert!(!larp_shader::SWITCHES.contains(&"VODKA_RT_OPAQUE_FAST"));
+    }
+
+    #[test]
     fn preparation_and_live_translation_choose_the_same_binding_abi() {
         for actual in ["vertex", "pixel", "compute", "mesh"] {
             for replacement in [None, Some(actual), Some("compute")] {

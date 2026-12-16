@@ -548,10 +548,52 @@ pub(crate) fn opt_profile_of(h: u64) -> OptProfile {
     if let Some(prof) = env.wildcard {
         return prof;
     }
+    static HOT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let hot = *HOT.get_or_init(|| parse_hot_profiles(std::env::var("VODKA_HOT_PROFILES_V75").ok().as_deref()));
+    builtin_profile(h, hot)
+}
+
+fn parse_hot_profiles(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+// Experimental 4K DLSS Quality profiles. Explicit user overrides still win.
+// Tag 12 in rules_for fingerprints the resolved profile for each program.
+fn builtin_profile(h: u64, hot: bool) -> OptProfile {
+    if hot {
+        match h {
+            0x5cf00dc39042edaf | 0x2dc364df5d3278b8 => return OptProfile::BalancedSinkRemat,
+            0x34fb51b8a0312e82 => return OptProfile::BalancedRemat,
+            0x48e74d16cbfa45e3 => return OptProfile::BalancedSinkRematWide,
+            0x6318f669e4f17d65 => return OptProfile::RematOnly,
+            _ => {}
+        }
+    }
     PROFILES
         .iter()
         .find(|e| e.0 == h)
         .map_or(OptProfile::Auto, |e| e.1)
+}
+
+#[test]
+fn hot_profiles_v75_are_opt_in_and_scoped() {
+    use OptProfile::*;
+    for value in [None, Some(""), Some("0"), Some("true"), Some("2")] {
+        assert!(!parse_hot_profiles(value));
+    }
+    assert!(parse_hot_profiles(Some("1")));
+    for (hash, normal, hot) in [
+        (0x5cf00dc39042edaf, BalancedRemat, BalancedSinkRemat),
+        (0x2dc364df5d3278b8, Auto, BalancedSinkRemat),
+        (0x34fb51b8a0312e82, Auto, BalancedRemat),
+        (0x48e74d16cbfa45e3, BalancedRematWide, BalancedSinkRematWide),
+        (0x6318f669e4f17d65, Standard, RematOnly),
+        (0x922e1d0ee1e19a85, NoHoist, NoHoist),
+        (0, Auto, Auto),
+    ] {
+        assert_eq!(builtin_profile(hash, false), normal);
+        assert_eq!(builtin_profile(hash, true), hot);
+    }
 }
 
 /// The resolved optimization profile of the program currently being emitted on this thread.
