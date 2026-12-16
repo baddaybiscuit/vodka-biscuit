@@ -582,7 +582,7 @@ fn parse_shadow_ps_strip(val: Option<&str>) -> bool {
 /// side-effect-free pixel shaders from depth-only graphics/mesh pipelines
 /// (`NumRenderTargets == 0` and `DSVFormat != UNKNOWN`) so the GPU runs
 /// pure hardware depth-only rasterization at 2x pixel rate.
-fn shadow_ps_strip_enabled() -> bool {
+pub(super) fn shadow_ps_strip_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse_shadow_ps_strip(std::env::var("VODKA_SHADOW_PS_STRIP").ok().as_deref());

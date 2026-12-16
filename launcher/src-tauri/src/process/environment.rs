@@ -121,6 +121,7 @@ const TURBO_PRESET_ENV: &[(&str, &str)] = &[
     ("LARP_REFLEX", "off"),
     ("LARP_HEAP_DIRECT", "1"),
     ("LARP_OBJECT_DIRECT", "1"),
+    // Keep Turbo on sendprep. The submit pipe bypasses both split options.
     ("VODKA_SENDPREP_SPLIT_LOW", "1"),
     ("VODKA_DIRECT_ALLOC", "1"),
     ("VODKA_DIRECT_ALLOC_SLOTS", "32"),
@@ -141,20 +142,52 @@ const TURBO_PRESET_ENV: &[(&str, &str)] = &[
     ("VODKA_SENDPREP_SPLIT_READBACK", "1"),
     ("VODKA_HEAP_DIRECT_V2", "1"),
     ("VODKA_SHADOW_PS_STRIP", "1"),
-    ("VODKA_THIN_STREAM_SUBMIT", "1"),
     ("VODKA_THIN_BACKLOG_PRIO", "1"),
-    ("VODKA_SUBMIT_PIPE", "1"),
     ("VODKA_PREP_AT_CLOSE", "1"),
-    ("VODKA_PREFIX_SCHED", "1"),
     ("VODKA_DESC_BATCH_CMP", "1"),
     ("VODKA_SENDPREP_INDEX", "1"),
     ("LARP_DLSS_PRESET", "E"),
 ];
 
-fn apply_turbo_preset(child: &mut Command, has_user_env: impl Fn(&str) -> bool) {
+fn apply_turbo_preset(child: &mut Command, parent: impl Fn(&str) -> Option<std::ffi::OsString>) {
     for &(key, value) in TURBO_PRESET_ENV {
-        if !has_user_env(key) {
-            child.env(key, value);
+        match parent(key) {
+            // Windows clears managed variables before both play and preparation.
+            Some(user) if key == "LARP_REFLEX" => {
+                child.env(key, user);
+            }
+            Some(_) => {}
+            None => {
+                child.env(key, value);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod turbo_tests {
+    use super::*;
+
+    #[test]
+    fn turbo_uses_sendprep_without_early_submission() {
+        for key in ["VODKA_SENDPREP_SPLIT_LOW", "VODKA_SENDPREP_SPLIT_READBACK"] {
+            assert!(TURBO_PRESET_ENV.contains(&(key, "1")));
+        }
+        for key in ["VODKA_SUBMIT_PIPE", "VODKA_THIN_STREAM_SUBMIT", "VODKA_PREFIX_SCHED"] {
+            assert!(!TURBO_PRESET_ENV.iter().any(|&(name, _)| name == key));
+        }
+    }
+
+    #[test]
+    fn turbo_restores_reflex_after_managed_environment_clear() {
+        for value in [None, Some("off"), Some("boost")] {
+            let mut child = Command::new("test");
+            child.env_remove("LARP_REFLEX");
+            apply_turbo_preset(&mut child, |key| {
+                (key == "LARP_REFLEX").then_some(value).flatten().map(Into::into)
+            });
+            let actual = child.get_envs().find(|(k, _)| *k == "LARP_REFLEX").unwrap().1;
+            assert_eq!(actual, Some(std::ffi::OsStr::new(value.unwrap_or("off"))));
         }
     }
 }
@@ -433,7 +466,7 @@ pub(super) fn build(
     }
     if !crate::platform::WRAPPED && kind == Kind::Shaders {
         if launch.turbo_preset {
-            apply_turbo_preset(&mut child, |key| std::env::var_os(key).is_some());
+            apply_turbo_preset(&mut child, |key| std::env::var_os(key));
         }
         return Ok(child);
     }
@@ -513,7 +546,7 @@ pub(super) fn build(
         child.env("LARP_DSTORAGE_CACHE_GB", cap.to_string());
     }
     if launch.turbo_preset {
-        apply_turbo_preset(&mut child, |key| std::env::var_os(key).is_some());
+        apply_turbo_preset(&mut child, |key| std::env::var_os(key));
     }
 
     if kind == Kind::Shaders {
